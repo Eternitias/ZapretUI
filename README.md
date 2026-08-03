@@ -3,7 +3,7 @@
 # ZapretUI
 
 
-**Минималистичный графический интерфейс для управления [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
+Минималистичный графический интерфейс для управления [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
 
 </div>
 
