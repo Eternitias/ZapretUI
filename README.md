@@ -40,13 +40,13 @@
 
 ```text
 zapret-discord-youtube-*\
-├─ service.bat
-├─ general*.bat
 ├─ bin\
 ├─ lists\
 ├─ utils\
-├─ ZapretUI.vbs
-└─ ZapretUI\
+├─ ZapretUI\
+├─ general*.bat
+├─ service.bat
+└─ ZapretUI.vbs
 ```
 
 
