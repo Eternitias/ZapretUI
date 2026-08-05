@@ -73,6 +73,148 @@ function Get-ZapretUiInternalDataDirectory {
     return $path
 }
 
+function Get-ZapretManualSessionPath {
+    return Join-Path (Get-ZapretUiInternalDataDirectory) 'manual-session.json'
+}
+
+function Remove-ZapretManualSession {
+    Remove-Item -LiteralPath (Get-ZapretManualSessionPath) -Force -ErrorAction SilentlyContinue
+}
+
+function Set-ZapretManualSession {
+    param(
+        [Parameter(Mandatory=$true)][System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory=$true)][string]$StrategyPath
+    )
+
+    $startedAtUtc = $null
+    try { $startedAtUtc = $Process.StartTime.ToUniversalTime().ToString('o') } catch {}
+
+    $session = [ordered]@{
+        ProcessId = [int]$Process.Id
+        ProcessStartedAtUtc = $startedAtUtc
+        Strategy = [System.IO.Path]::GetFileNameWithoutExtension($StrategyPath)
+        StrategyPath = [System.IO.Path]::GetFullPath($StrategyPath)
+        RecordedAtUtc = [DateTime]::UtcNow.ToString('o')
+    }
+
+    $session | ConvertTo-Json | Set-Content -LiteralPath (Get-ZapretManualSessionPath) -Encoding UTF8
+}
+
+function Get-ZapretManualSession {
+    param([object[]]$Processes)
+
+    $processList = @($Processes | Where-Object { $null -ne $_ })
+    if ($processList.Count -eq 0) {
+        Remove-ZapretManualSession
+        return $null
+    }
+
+    $path = Get-ZapretManualSessionPath
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+
+    try {
+        $session = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $recordedProcessId = [int]$session.ProcessId
+        $process = @($processList | Where-Object { [int]$_.Id -eq $recordedProcessId } | Select-Object -First 1)
+        if ($process.Count -eq 0) {
+            Remove-ZapretManualSession
+            return $null
+        }
+
+        if ($session.ProcessStartedAtUtc) {
+            try {
+                $recordedStart = [DateTime]::Parse([string]$session.ProcessStartedAtUtc).ToUniversalTime()
+                $actualStart = $process[0].StartTime.ToUniversalTime()
+                if ([Math]::Abs(($actualStart - $recordedStart).TotalSeconds) -gt 2) {
+                    Remove-ZapretManualSession
+                    return $null
+                }
+            } catch {
+                Remove-ZapretManualSession
+                return $null
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace([string]$session.Strategy)) { return $null }
+        return $session
+    } catch {
+        Remove-ZapretManualSession
+        return $null
+    }
+}
+
+function ConvertTo-ZapretComparableArguments {
+    param([AllowEmptyString()][string]$Text)
+    if ($null -eq $Text) { return '' }
+    return ([regex]::Replace($Text, '\s+', ' ')).Trim()
+}
+
+function Get-ZapretProcessCommandLine {
+    param([Parameter(Mandatory=$true)][int]$ProcessId)
+
+    try {
+        $item = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = $ProcessId") -ErrorAction Stop
+        if ($item) { return [string]$item.CommandLine }
+    } catch {}
+
+    try {
+        $item = Get-WmiObject -Class Win32_Process -Filter ("ProcessId = $ProcessId") -ErrorAction Stop
+        if ($item) { return [string]$item.CommandLine }
+    } catch {}
+
+    return $null
+}
+
+function Find-ZapretManualStrategyByProcess {
+    param([object[]]$Processes)
+
+    foreach ($process in @($Processes | Where-Object { $null -ne $_ })) {
+        $commandLine = Get-ZapretProcessCommandLine -ProcessId ([int]$process.Id)
+        if ([string]::IsNullOrWhiteSpace($commandLine)) { continue }
+
+        $match = [regex]::Match($commandLine, '(?is)\bwinws(?:\.exe)?"?\s+(?<args>.*)$')
+        if (-not $match.Success) { continue }
+        $actualArguments = ConvertTo-ZapretComparableArguments -Text $match.Groups['args'].Value
+
+        foreach ($strategy in @(Get-ZapretStrategies)) {
+            try {
+                $expectedArguments = ConvertTo-ZapretComparableArguments -Text (Get-StrategyArgumentText -Path $strategy.FullName -Expand)
+                if ([string]::Equals($actualArguments, $expectedArguments, [System.StringComparison]::Ordinal)) {
+                    try { Set-ZapretManualSession -Process $process -StrategyPath $strategy.FullName } catch {}
+                    return $strategy
+                }
+            } catch {}
+        }
+    }
+
+    return $null
+}
+
+function Get-ZapretManualStrategyInfo {
+    param([object[]]$Processes)
+
+    $session = Get-ZapretManualSession -Processes $Processes
+    if ($session) {
+        return [PSCustomObject]@{
+            Name = [string]$session.Strategy
+            Path = [string]$session.StrategyPath
+            Source = 'Session'
+        }
+    }
+
+    $matched = Find-ZapretManualStrategyByProcess -Processes $Processes
+    if ($matched) {
+        return [PSCustomObject]@{
+            Name = [string]$matched.BaseName
+            Path = [string]$matched.FullName
+            Source = 'CommandLine'
+        }
+    }
+
+    return $null
+}
+
 function Move-LegacyZapretUiStorage {
     if (-not $script:ZapretRoot) { return }
 
@@ -690,7 +832,7 @@ function Get-ZapretServiceState {
     $serviceKeyPath = 'HKLM:\System\CurrentControlSet\Services\zapret'
     $service = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
     $winDivert = Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue
-    $process = Get-Process -Name 'winws' -ErrorAction SilentlyContinue
+    $process = @(Get-Process -Name 'winws' -ErrorAction SilentlyContinue)
     $serviceKey = $null
     try { $serviceKey = Get-ItemProperty -LiteralPath $serviceKeyPath -ErrorAction Stop } catch {}
 
@@ -713,14 +855,23 @@ function Get-ZapretServiceState {
         'NotInstalled'
     }
 
+    $manualStrategy = $null
+    if ($process.Count -gt 0 -and -not $serviceKeyPresent) {
+        $manualStrategy = Get-ZapretManualStrategyInfo -Processes $process
+    } elseif ($process.Count -eq 0) {
+        Remove-ZapretManualSession
+    }
+
     return [PSCustomObject]@{
         ServiceInstalled = $installed
         ServiceKeyPresent = $serviceKeyPresent
         ServiceConfigured = $serviceConfigured
         ServiceStatus = $status
         WinDivertStatus = if ($winDivert) { $winDivert.Status.ToString() } else { 'NotInstalled' }
-        WinwsRunning = [bool]$process
+        WinwsRunning = [bool]($process.Count -gt 0)
         Strategy = $strategy
+        ManualStrategy = if ($manualStrategy) { [string]$manualStrategy.Name } else { $null }
+        ManualStrategyPath = if ($manualStrategy) { [string]$manualStrategy.Path } else { $null }
         ImagePath = $imagePath
     }
 }
@@ -768,6 +919,7 @@ function Remove-ZapretServices {
     }
 
     Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Remove-ZapretManualSession
 
     $zapretKey = 'HKLM:\System\CurrentControlSet\Services\zapret'
     for ($i = 0; $i -lt 50; $i++) {
@@ -965,14 +1117,18 @@ function Start-ZapretStandalone {
     }
 
     Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Remove-ZapretManualSession
     Enable-TcpTimestamps
     $winws = Get-ZapretPath 'bin\winws.exe'
     $args = Get-StrategyArgumentText -Path $StrategyPath -Expand
-    return Start-Process -FilePath $winws -ArgumentList $args -WorkingDirectory (Split-Path -Parent $winws) -WindowStyle Hidden -PassThru
+    $process = Start-Process -FilePath $winws -ArgumentList $args -WorkingDirectory (Split-Path -Parent $winws) -WindowStyle Hidden -PassThru
+    Set-ZapretManualSession -Process $process -StrategyPath $StrategyPath
+    return $process
 }
 
 function Stop-ZapretStandalone {
     Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Remove-ZapretManualSession
 }
 
 function Restart-ActiveZapret {
@@ -1656,6 +1812,7 @@ function Get-ZapretActiveProfileName {
     if ($state.ServiceInstalled -and $state.Strategy) { return "Базовый режим; служба «$($state.Strategy)» остановлена" }
     if ($state.ServiceInstalled) { return 'Базовый режим; служба zapret остановлена' }
     if ($state.ServiceKeyPresent) { return 'Базовый режим; служба zapret повреждена' }
+    if ($state.WinwsRunning -and $state.ManualStrategy) { return "Ручной запуск winws: $($state.ManualStrategy)" }
     if ($state.WinwsRunning) { return 'Ручной запуск winws (стратегия не определена)' }
     return 'Базовый zapret'
 }

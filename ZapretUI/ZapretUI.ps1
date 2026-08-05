@@ -44,24 +44,6 @@ Write-ZapretUiLog -Category 'Application' -Message ("Запуск ZapretUI $scri
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, Microsoft.VisualBasic
 
-# Отдельный AppUserModelID позволяет Windows связывать окно с иконкой ZapretUI,
-# а не с общим процессом powershell.exe.
-try {
-    if (-not ('ZapretUiNativeShell' -as [type])) {
-        Add-Type -TypeDefinition @"
-using System.Runtime.InteropServices;
-public static class ZapretUiNativeShell
-{
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
-}
-"@
-    }
-    [void][ZapretUiNativeShell]::SetCurrentProcessExplicitAppUserModelID('Flowseal.ZapretUI')
-} catch {
-    Write-ZapretUiLog -Category 'Application' -Message ("Не удалось установить AppUserModelID: $($_.Exception.Message)") -Level 'WARN' | Out-Null
-}
-
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -510,7 +492,14 @@ public static class ZapretUiNativeShell
                                 <StackPanel><TextBlock Text="winws" Foreground="{StaticResource MutedBrush}"/><StackPanel Orientation="Horizontal" Margin="0,8,0,0"><Ellipse Name="DotProcess" Width="8" Height="8" Fill="{StaticResource MutedBrush}" Margin="0,0,8,0"/><TextBlock Name="TxtProcessStatus" Text="..." FontSize="15" FontWeight="SemiBold"/></StackPanel></StackPanel>
                             </Border>
                             <Border Style="{StaticResource Card}" Margin="0">
-                                <StackPanel><TextBlock Text="Стратегия" Foreground="{StaticResource MutedBrush}"/><TextBlock Name="TxtStrategyStatus" Text="..." FontSize="13" FontWeight="SemiBold" Margin="0,8,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/></StackPanel>
+                                <StackPanel>
+                                    <TextBlock Text="Стратегия" Foreground="{StaticResource MutedBrush}"/>
+                                    <Grid Margin="0,8,0,0">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                        <Ellipse Name="DotStrategy" Width="8" Height="8" Fill="{StaticResource MutedBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                        <TextBlock Grid.Column="1" Name="TxtStrategyStatus" Text="..." FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                                    </Grid>
+                                </StackPanel>
                             </Border>
                         </UniformGrid>
 
@@ -795,30 +784,6 @@ public static class ZapretUiNativeShell
 $reader = New-Object System.Xml.XmlNodeReader -ArgumentList $xaml
 $window = [Windows.Markup.XamlReader]::Load($reader)
 
-# Иконка загружается полностью в память. Это не оставляет 1.ico заблокированным
-# и позволяет обновляющему модулю работать, пока Windows кэширует значок.
-try {
-    $windowIconPath = Join-Path $PSScriptRoot 'ico\1.ico'
-    if (Test-Path -LiteralPath $windowIconPath -PathType Leaf) {
-        $iconBytes = [System.IO.File]::ReadAllBytes($windowIconPath)
-        $iconStream = [System.IO.MemoryStream]::new($iconBytes, $false)
-        try {
-            $windowIcon = [System.Windows.Media.Imaging.BitmapFrame]::Create(
-                $iconStream,
-                [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat,
-                [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
-            )
-            $windowIcon.Freeze()
-            $window.Icon = $windowIcon
-        } finally {
-            $iconStream.Dispose()
-        }
-    }
-} catch {
-    Write-ZapretUiLog -Category 'Application' -Message ("Не удалось загрузить иконку окна: $($_.Exception.Message)") -Level 'WARN' | Out-Null
-}
-
-
 function Find-Control([string]$Name) { $window.FindName($Name) }
 function Get-Brush([string]$Name) { $window.Resources[$Name] }
 
@@ -874,6 +839,15 @@ $script:StrategyFindText = ''
 $script:ListLookup = @{}
 $script:BestStrategyName = $null
 $script:BestStrategyPath = $null
+$script:CurrentZapretState = $null
+$script:ActiveGameFilterMode = $null
+$script:ActiveIpsetMode = $null
+$script:ActiveUpdateCheckEnabled = $false
+$script:ActiveDiscordFakeName = $null
+$script:ActiveGameFakeName = $null
+$script:ActiveDiscordFakeFingerprint = $null
+$script:ActiveGameFakeFingerprint = $null
+$script:FakeFingerprintByPath = @{}
 
 $stateBase = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:APPDATA) { $env:APPDATA } else { $env:TEMP }
 $stateRoot = Join-Path $stateBase 'ZapretUI'
@@ -1061,22 +1035,85 @@ function Select-FakeByBaseName([System.Windows.Controls.ComboBox]$Combo, [string
     }
 }
 
+function Get-CachedFakeFingerprint {
+    param([Parameter(Mandatory=$true)][string]$Path)
+
+    try {
+        $key = [System.IO.Path]::GetFullPath($Path)
+        if ($script:FakeFingerprintByPath.ContainsKey($key)) {
+            return [string]$script:FakeFingerprintByPath[$key]
+        }
+
+        if (-not (Test-Path -LiteralPath $key -PathType Leaf)) { return $null }
+        $fingerprint = Get-ZapretStrategyFingerprint -Path $key
+        $script:FakeFingerprintByPath[$key] = $fingerprint
+        return $fingerprint
+    } catch {
+        return $null
+    }
+}
+
+function Get-ActiveFakeInfo {
+    param(
+        [Parameter(Mandatory=$true)][ValidateSet('discord','game')][string]$Type,
+        [Parameter(Mandatory=$true)][object[]]$Files
+    )
+
+    $activeName = if ($Type -eq 'discord') { 'ACTIVE_DISCORD_UDP.bin' } else { 'ACTIVE_GAME_UDP.bin' }
+    $activePath = Get-ZapretPath (Join-Path 'bin' $activeName)
+    $fingerprint = Get-CachedFakeFingerprint -Path $activePath
+
+    if (-not $fingerprint) {
+        return [PSCustomObject]@{
+            Name = '(не найден)'
+            Fingerprint = $null
+        }
+    }
+
+    $matchedName = $null
+    foreach ($file in $Files) {
+        $candidateFingerprint = Get-CachedFakeFingerprint -Path $file.FullName
+        if ($candidateFingerprint -and [string]::Equals($candidateFingerprint, $fingerprint, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $matchedName = [string]$file.BaseName
+            break
+        }
+    }
+
+    return [PSCustomObject]@{
+        Name = if ($matchedName) { $matchedName } else { '(пользовательский)' }
+        Fingerprint = $fingerprint
+    }
+}
+
 function Refresh-Fakes {
     $selectedDiscord = if ($cmbDiscordFake.SelectedItem) { $cmbDiscordFake.SelectedItem.BaseName } else { $null }
     $selectedGame = if ($cmbGameFake.SelectedItem) { $cmbGameFake.SelectedItem.BaseName } else { $null }
-    $activeDiscord = Get-ActiveFakeName discord
-    $activeGame = Get-ActiveFakeName game
     $files = @(Get-FakeFiles)
+
+    # Отпечатки вычисляются один раз при полном обновлении состояния.
+    # При обычном выборе UI сравнивает кэш, а не хеширует BIN-файлы заново.
+    $script:FakeFingerprintByPath = @{}
+    foreach ($file in $files) {
+        [void](Get-CachedFakeFingerprint -Path $file.FullName)
+    }
+
+    $discordInfo = Get-ActiveFakeInfo -Type discord -Files $files
+    $gameInfo = Get-ActiveFakeInfo -Type game -Files $files
+    $script:ActiveDiscordFakeName = [string]$discordInfo.Name
+    $script:ActiveGameFakeName = [string]$gameInfo.Name
+    $script:ActiveDiscordFakeFingerprint = $discordInfo.Fingerprint
+    $script:ActiveGameFakeFingerprint = $gameInfo.Fingerprint
+
     $cmbDiscordFake.ItemsSource = $files
     $cmbGameFake.ItemsSource = $files
 
-    Select-FakeByBaseName $cmbDiscordFake $(if ($selectedDiscord) { $selectedDiscord } else { $activeDiscord })
-    Select-FakeByBaseName $cmbGameFake $(if ($selectedGame) { $selectedGame } else { $activeGame })
+    Select-FakeByBaseName $cmbDiscordFake $(if ($selectedDiscord) { $selectedDiscord } else { $script:ActiveDiscordFakeName })
+    Select-FakeByBaseName $cmbGameFake $(if ($selectedGame) { $selectedGame } else { $script:ActiveGameFakeName })
     if (-not $cmbDiscordFake.SelectedItem -and $files.Count -gt 0) { $cmbDiscordFake.SelectedIndex = 0 }
     if (-not $cmbGameFake.SelectedItem -and $files.Count -gt 0) { $cmbGameFake.SelectedIndex = 0 }
 
-    (Find-Control 'TxtStatusDiscordFake').Text = $activeDiscord
-    (Find-Control 'TxtStatusGameFake').Text = $activeGame
+    (Find-Control 'TxtStatusDiscordFake').Text = $script:ActiveDiscordFakeName
+    (Find-Control 'TxtStatusGameFake').Text = $script:ActiveGameFakeName
 }
 
 function Set-Dot([string]$Name, [string]$Kind) {
@@ -1088,7 +1125,7 @@ function Set-StateButton {
     param(
         [Parameter(Mandatory=$true)][System.Windows.Controls.Button]$Button,
         [Parameter(Mandatory=$true)][string]$Text,
-        [ValidateSet('normal','primary','success','warning')][string]$Kind = 'normal',
+        [ValidateSet('normal','primary','success','warning','danger')][string]$Kind = 'normal',
         [bool]$Interactive = $true
     )
 
@@ -1107,6 +1144,10 @@ function Set-StateButton {
             $Button.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromRgb(91, 68, 20))
             $Button.BorderBrush = Get-Brush 'WarningBrush'
         }
+        'danger' {
+            $Button.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromRgb(82, 31, 38))
+            $Button.BorderBrush = Get-Brush 'ErrorBrush'
+        }
         'primary' {
             $Button.Background = Get-Brush 'AccentBrush'
             $Button.BorderBrush = New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromRgb(34,199,232))
@@ -1118,6 +1159,61 @@ function Set-StateButton {
     }
 }
 
+
+function Update-StrategySelectionUi {
+    param([object]$State = $script:CurrentZapretState)
+
+    if (-not $State) { return }
+
+    $manualRunning = [bool](
+        $State.WinwsRunning -and
+        -not $State.ServiceInstalled -and
+        -not $State.ServiceKeyPresent
+    )
+
+    $btnRestart.IsEnabled = $State.ServiceInstalled
+    if (
+        $State.ServiceInstalled -and
+        $cmbStrategies.SelectedItem -and
+        -not [string]::Equals(
+            [string]$State.Strategy,
+            [string]$cmbStrategies.SelectedItem.BaseName,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+    ) {
+        $btnRestart.Content = 'Применить и перезапустить'
+    } else {
+        $btnRestart.Content = 'Перезапустить'
+    }
+
+    if ($State.ServiceKeyPresent) {
+        Set-StateButton -Button $btnStartManual -Text 'Недоступно' -Kind normal -Interactive $false
+        $btnStartManual.IsEnabled = $false
+        Set-StateButton -Button $btnStopManual -Text 'Остановить' -Kind danger -Interactive $false
+        $btnStopManual.IsEnabled = $false
+    } elseif ($manualRunning) {
+        Set-StateButton -Button $btnStartManual -Text 'Запущено' -Kind success -Interactive $false
+        $manualStrategyChanged = [bool](
+            $cmbStrategies.SelectedItem -and
+            $State.ManualStrategy -and
+            -not [string]::Equals(
+                [string]$State.ManualStrategy,
+                [string]$cmbStrategies.SelectedItem.BaseName,
+                [System.StringComparison]::OrdinalIgnoreCase
+            )
+        )
+        if ($manualStrategyChanged) {
+            Set-StateButton -Button $btnStopManual -Text 'Применить и перезапустить' -Kind warning -Interactive $true
+        } else {
+            Set-StateButton -Button $btnStopManual -Text 'Остановить' -Kind danger -Interactive $true
+        }
+    } else {
+        Set-StateButton -Button $btnStartManual -Text 'Запустить' -Kind normal -Interactive $true
+        Set-StateButton -Button $btnStopManual -Text 'Остановить' -Kind danger -Interactive $false
+        $btnStopManual.IsEnabled = $false
+    }
+}
+
 function Refresh-ManualDescription {
     $name = if ($cmbStrategies.SelectedItem) { $cmbStrategies.SelectedItem.BaseName } else { 'не выбрана' }
     $txtManualDescription.Text = "Запуск выбранной стратегии «$name» без установки службы."
@@ -1125,6 +1221,8 @@ function Refresh-ManualDescription {
 
 function Refresh-State {
     $state = Get-ZapretServiceState
+    $script:CurrentZapretState = $state
+    $manualRunning = [bool]($state.WinwsRunning -and -not $state.ServiceInstalled -and -not $state.ServiceKeyPresent)
 
     $serviceLabel = switch ($state.ServiceStatus) {
         'Running' { 'Running' }
@@ -1134,10 +1232,29 @@ function Refresh-State {
     }
     (Find-Control 'TxtServiceStatus').Text = $serviceLabel
     (Find-Control 'TxtProcessStatus').Text = if ($state.WinwsRunning) { 'Running' } else { 'Stopped' }
-    (Find-Control 'TxtStrategyStatus').Text = if ($state.Strategy) { $state.Strategy } else { 'Не установлена' }
+
+    $strategyLabel = if ($state.Strategy) {
+        $state.Strategy
+    } elseif ($manualRunning -and $state.ManualStrategy) {
+        $state.ManualStrategy
+    } elseif ($manualRunning) {
+        'Не определена (ручной режим)'
+    } else {
+        'Не установлена'
+    }
+    (Find-Control 'TxtStrategyStatus').Text = $strategyLabel
+
+    $strategyDotKind = if ($state.Strategy -or ($manualRunning -and $state.ManualStrategy)) {
+        'success'
+    } elseif ($manualRunning -or $state.ServiceKeyPresent) {
+        'warning'
+    } else {
+        'error'
+    }
 
     Set-Dot 'DotService' $(if ($state.ServiceStatus -eq 'Running') { 'success' } elseif ($state.ServiceInstalled) { 'warning' } else { 'error' })
     Set-Dot 'DotProcess' $(if ($state.WinwsRunning) { 'success' } else { 'warning' })
+    Set-Dot 'DotStrategy' $strategyDotKind
 
     if ($state.ServiceInstalled) {
         Set-StateButton -Button $btnInstall -Text 'Установлена' -Kind success -Interactive $false
@@ -1147,42 +1264,37 @@ function Refresh-State {
         Set-StateButton -Button $btnInstall -Text 'Установить' -Kind primary -Interactive $true
     }
 
-    $btnRestart.IsEnabled = $state.ServiceInstalled
-    if ($state.ServiceInstalled -and $cmbStrategies.SelectedItem -and $state.Strategy -ne $cmbStrategies.SelectedItem.BaseName) {
-        $btnRestart.Content = 'Применить и перезапустить'
-    } else {
-        $btnRestart.Content = 'Перезапустить'
-    }
     $btnRemove.IsEnabled = $state.ServiceKeyPresent
+    Update-StrategySelectionUi -State $state
 
-    $manualRunning = [bool]($state.WinwsRunning -and -not $state.ServiceInstalled -and -not $state.ServiceKeyPresent)
-    if ($state.ServiceKeyPresent) {
-        Set-StateButton -Button $btnStartManual -Text 'Недоступно' -Kind normal -Interactive $false
-        $btnStartManual.IsEnabled = $false
-        $btnStopManual.IsEnabled = $false
-    } elseif ($manualRunning) {
-        Set-StateButton -Button $btnStartManual -Text 'Запущено' -Kind success -Interactive $false
-        $btnStopManual.IsEnabled = $true
-    } else {
-        Set-StateButton -Button $btnStartManual -Text 'Запустить' -Kind normal -Interactive $true
-        $btnStopManual.IsEnabled = $false
-    }
+    # Потенциально тяжёлые настройки читаются один раз при полном обновлении.
+    # Обычный выбор в ComboBox использует кэш и не блокирует поток интерфейса.
+    $script:ActiveGameFilterMode = Get-GameFilterMode
+    $script:ActiveIpsetMode = Get-IpsetMode
+    $script:ActiveUpdateCheckEnabled = [bool](Get-UpdateCheckEnabled)
 
     $script:RefreshingControls = $true
     try {
         if (-not $script:SettingsDirty) {
-            $cmbGameFilter.SelectedValue = Get-GameFilterMode
-            $cmbIpsetMode.SelectedValue = Get-IpsetMode
+            $cmbGameFilter.SelectedValue = $script:ActiveGameFilterMode
+            $cmbIpsetMode.SelectedValue = $script:ActiveIpsetMode
         }
-        $chkUpdateCheck.IsChecked = Get-UpdateCheckEnabled
-    } finally { $script:RefreshingControls = $false }
+        $chkUpdateCheck.IsChecked = $script:ActiveUpdateCheckEnabled
+        Refresh-Fakes
+    } finally {
+        $script:RefreshingControls = $false
+    }
 
-    (Find-Control 'TxtStatusGameFilter').Text = Get-GameFilterDisplayName
-    (Find-Control 'TxtStatusIpset').Text = Get-IpsetMode
-    (Find-Control 'TxtStatusUpdateCheck').Text = if (Get-UpdateCheckEnabled) { 'enabled' } else { 'disabled' }
+    (Find-Control 'TxtStatusGameFilter').Text = switch ($script:ActiveGameFilterMode) {
+        'all' { 'TCP+UDP' }
+        'tcp' { 'TCP' }
+        'udp' { 'UDP' }
+        default { 'disabled' }
+    }
+    (Find-Control 'TxtStatusIpset').Text = $script:ActiveIpsetMode
+    (Find-Control 'TxtStatusUpdateCheck').Text = if ($script:ActiveUpdateCheckEnabled) { 'enabled' } else { 'disabled' }
     (Find-Control 'TxtCheckedProfile').Text = Get-ZapretActiveProfileName
     Refresh-ManualDescription
-    Refresh-Fakes
 }
 
 function Start-ZapretAutomaticUpdate {
@@ -1733,18 +1845,48 @@ function Test-SelectedFakeChanged {
         [Parameter(Mandatory=$true)][System.Windows.Controls.ComboBox]$Combo,
         [Parameter(Mandatory=$true)][ValidateSet('discord','game')][string]$Type
     )
+
     if (-not $Combo.SelectedItem) { return $false }
-    $activeName = if ($Type -eq 'discord') { 'ACTIVE_DISCORD_UDP.bin' } else { 'ACTIVE_GAME_UDP.bin' }
-    $activePath = Get-ZapretPath (Join-Path 'bin' $activeName)
-    return -not (Test-ZapretFileContentEqual -FirstPath $Combo.SelectedItem.FullName -SecondPath $activePath)
+
+    $selectedFingerprint = Get-CachedFakeFingerprint -Path $Combo.SelectedItem.FullName
+    $activeFingerprint = if ($Type -eq 'discord') {
+        $script:ActiveDiscordFakeFingerprint
+    } else {
+        $script:ActiveGameFakeFingerprint
+    }
+
+    if (-not $selectedFingerprint -or -not $activeFingerprint) { return $true }
+    return -not [string]::Equals(
+        [string]$selectedFingerprint,
+        [string]$activeFingerprint,
+        [System.StringComparison]::OrdinalIgnoreCase
+    )
 }
 
 function Get-PendingSettingChanges {
     $changes = New-Object 'System.Collections.Generic.List[string]'
-    if ($cmbGameFilter.SelectedValue -and ([string]$cmbGameFilter.SelectedValue -ne (Get-GameFilterMode))) { [void]$changes.Add('Game Filter') }
-    if ($cmbIpsetMode.SelectedValue -and ([string]$cmbIpsetMode.SelectedValue -ne (Get-IpsetMode))) { [void]$changes.Add('IPSet Filter') }
-    if (Test-SelectedFakeChanged -Combo $cmbDiscordFake -Type discord) { [void]$changes.Add('Discord fake') }
-    if (Test-SelectedFakeChanged -Combo $cmbGameFake -Type game) { [void]$changes.Add('Game Filter fake') }
+
+    if (
+        $cmbGameFilter.SelectedValue -and
+        ([string]$cmbGameFilter.SelectedValue -ne [string]$script:ActiveGameFilterMode)
+    ) {
+        [void]$changes.Add('Game Filter')
+    }
+
+    if (
+        $cmbIpsetMode.SelectedValue -and
+        ([string]$cmbIpsetMode.SelectedValue -ne [string]$script:ActiveIpsetMode)
+    ) {
+        [void]$changes.Add('IPSet Filter')
+    }
+
+    if (Test-SelectedFakeChanged -Combo $cmbDiscordFake -Type discord) {
+        [void]$changes.Add('Discord fake')
+    }
+    if (Test-SelectedFakeChanged -Combo $cmbGameFake -Type game) {
+        [void]$changes.Add('Game Filter fake')
+    }
+
     return $changes.ToArray()
 }
 
@@ -1766,15 +1908,13 @@ function Reset-PendingSettings {
 
     $script:RefreshingControls = $true
     try {
-        $cmbGameFilter.SelectedValue = Get-GameFilterMode
-        $cmbIpsetMode.SelectedValue = Get-IpsetMode
+        $cmbGameFilter.SelectedValue = $script:ActiveGameFilterMode
+        $cmbIpsetMode.SelectedValue = $script:ActiveIpsetMode
 
-        $activeDiscord = Get-ActiveFakeName discord
-        $activeGame = Get-ActiveFakeName game
         $cmbDiscordFake.SelectedItem = $null
         $cmbGameFake.SelectedItem = $null
-        Select-FakeByBaseName $cmbDiscordFake $activeDiscord
-        Select-FakeByBaseName $cmbGameFake $activeGame
+        Select-FakeByBaseName $cmbDiscordFake $script:ActiveDiscordFakeName
+        Select-FakeByBaseName $cmbGameFake $script:ActiveGameFakeName
     } finally {
         $script:RefreshingControls = $false
     }
@@ -2031,7 +2171,7 @@ $cmbStrategies.Add_SelectionChanged({
     $script:Preferences.LastStrategy = $requestedName
     Save-Preferences
     Refresh-ManualDescription
-    if ((Get-ZapretServiceState).ServiceInstalled) { Refresh-State }
+    Update-StrategySelectionUi
 })
 $cmbEditorStrategy.Add_SelectionChanged({
     if ($script:StrategySelectionGuard) { return }
@@ -2076,7 +2216,7 @@ $cmbEditorStrategy.Add_SelectionChanged({
         $script:Preferences.LastStrategy = $newItem.Name
         Save-Preferences
         Refresh-ManualDescription
-        if ((Get-ZapretServiceState).ServiceInstalled) { Refresh-State }
+        Update-StrategySelectionUi
     }
     Load-SelectedStrategyArgs
 })
@@ -2091,6 +2231,7 @@ $cmbTestStrategy.Add_SelectionChanged({
     $script:Preferences.LastStrategy = $requestedName
     Save-Preferences
     Refresh-ManualDescription
+    Update-StrategySelectionUi
 })
 $cmbListFiles.Add_SelectionChanged({ Load-SelectedList; Refresh-ListInfo })
 $txtStrategyArgs.Add_TextChanged({ Update-StrategyEditorState })
@@ -2127,7 +2268,34 @@ $txtStrategyArgs.Add_PreviewKeyDown({
 })
 (Find-Control 'BtnRefresh').Add_Click({ Invoke-UiAction 'Обновление статуса...' { Refresh-Strategies; Refresh-State; Refresh-VersionStatus } })
 (Find-Control 'BtnStartStandalone').Add_Click({ Invoke-UiAction 'Ручной запуск...' { $s=Get-SelectedStrategy $cmbStrategies; Start-ZapretStandalone -StrategyPath $s.FullName | Out-Null; Start-Sleep -Milliseconds 350; Refresh-State } })
-(Find-Control 'BtnStopStandalone').Add_Click({ Invoke-UiAction 'Остановка winws.exe...' { Stop-ZapretStandalone; Refresh-State } })
+(Find-Control 'BtnStopStandalone').Add_Click({
+    $state = Get-ZapretServiceState
+    $selected = Get-SelectedStrategy $cmbStrategies
+    $manualRunning = [bool]($state.WinwsRunning -and -not $state.ServiceInstalled -and -not $state.ServiceKeyPresent)
+    $strategyChanged = [bool](
+        $manualRunning -and
+        $state.ManualStrategy -and
+        -not [string]::Equals(
+            [string]$state.ManualStrategy,
+            [string]$selected.BaseName,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+    )
+
+    if ($strategyChanged) {
+        Invoke-UiAction 'Применение стратегии и перезапуск ручного режима...' {
+            Stop-ZapretStandalone
+            Start-Sleep -Milliseconds 300
+            Start-ZapretStandalone -StrategyPath $selected.FullName | Out-Null
+            Start-Sleep -Milliseconds 350
+            $updatedState = Get-ZapretServiceState
+            if (-not $updatedState.WinwsRunning) { throw 'winws.exe не запустился после применения стратегии.' }
+            Refresh-State
+        }
+    } else {
+        Invoke-UiAction 'Остановка winws.exe...' { Stop-ZapretStandalone; Refresh-State }
+    }
+})
 
 # Game Filter, IPSet Filter и fake-файлы только помечаются как изменённые.
 # Применение выполняется одной транзакцией и вызывает один перезапуск.
@@ -2139,12 +2307,19 @@ foreach ($combo in @($cmbGameFilter, $cmbIpsetMode, $cmbDiscordFake, $cmbGameFak
 
 $chkUpdateCheck.Add_Click({
     if ($script:RefreshingControls) { return }
+    $previousValue = $script:ActiveUpdateCheckEnabled
     try {
-        Set-UpdateCheckEnabled -Enabled ([bool]$chkUpdateCheck.IsChecked)
-        Write-ZapretUiLog -Category 'Settings' -Message ("Auto-Update Check: $([bool]$chkUpdateCheck.IsChecked)") | Out-Null
-        Refresh-State
+        $newValue = [bool]$chkUpdateCheck.IsChecked
+        Set-UpdateCheckEnabled -Enabled $newValue
+        $script:ActiveUpdateCheckEnabled = $newValue
+        (Find-Control 'TxtStatusUpdateCheck').Text = if ($newValue) { 'enabled' } else { 'disabled' }
+        Write-ZapretUiLog -Category 'Settings' -Message ("Auto-Update Check: $newValue") | Out-Null
         Set-Status 'Настройка сохранена' $false
     } catch {
+        $script:ActiveUpdateCheckEnabled = $previousValue
+        $script:RefreshingControls = $true
+        try { $chkUpdateCheck.IsChecked = $previousValue }
+        finally { $script:RefreshingControls = $false }
         Write-ZapretUiLog -Level 'ERROR' -Category 'Settings' -Message ("Ошибка Auto-Update Check: $($_.Exception.Message)") | Out-Null
         Show-Error 'Auto-Update Check' $_.Exception.Message
     }

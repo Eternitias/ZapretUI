@@ -14,20 +14,6 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 
-try {
-    if (-not ('ZapretUiUpdaterNativeShell' -as [type])) {
-        Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class ZapretUiUpdaterNativeShell {
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
-}
-"@
-    }
-    [void][ZapretUiUpdaterNativeShell]::SetCurrentProcessExplicitAppUserModelID('Flowseal.ZapretUI.Updater')
-} catch {}
-
 $uiDataRoot = Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:APPDATA) { $env:APPDATA } else { $env:TEMP }) 'ZapretUI'
 $logDirectory = Join-Path $uiDataRoot 'logs'
 $updateDirectory = Join-Path $uiDataRoot 'updates'
@@ -237,25 +223,6 @@ $btnClose = Find-Control 'BtnClose'
 $currentDisplay = if (($CurrentVersion + '').Trim()) { ($CurrentVersion + '').Trim() } else { 'неизвестно' }
 $expectedDisplay = if (($ExpectedVersion + '').Trim()) { ($ExpectedVersion + '').Trim() } else { 'последняя версия' }
 $txtVersions.Text = "Текущая версия: $currentDisplay    →    Новая версия: $expectedDisplay"
-
-try {
-    $iconPath = Join-Path $PSScriptRoot 'ico\1.ico'
-    if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
-        $iconBytes = [System.IO.File]::ReadAllBytes($iconPath)
-        $iconStream = [System.IO.MemoryStream]::new($iconBytes, $false)
-        try {
-            $icon = [System.Windows.Media.Imaging.BitmapFrame]::Create(
-                $iconStream,
-                [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat,
-                [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
-            )
-            $icon.Freeze()
-            $window.Icon = $icon
-        } finally {
-            $iconStream.Dispose()
-        }
-    }
-} catch {}
 
 function Format-ByteSize {
     param([int64]$Bytes)
