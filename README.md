@@ -14,6 +14,17 @@
 > [!WARNING]
 > Для управления службой, файлами `hosts` и сетевыми настройками требуются права администратора.
 
+---
+
+<div align="center">
+  <img src="./Images/1.png" width="90%">
+  <br><br>
+  <img src="./Images/2.png" width="90%">
+  <br><br>
+  <img src="./Images/3.png" width="90%">
+</div>
+
+---
 
 ## ⚙️ Возможности
 
