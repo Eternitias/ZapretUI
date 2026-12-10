@@ -11,6 +11,7 @@
 $ErrorActionPreference = 'Stop'
 Import-Module $ModulePath -Force
 Initialize-ZapretContext -Root $Root | Out-Null
+$script:TargetSnapshot = @(Get-ZapretTestTargets)
 
 function Send-Event {
     param([string]$Kind, [hashtable]$Values)
@@ -54,7 +55,7 @@ function Invoke-ParallelProfileChecks {
         [double]$StartupMs = 0
     )
 
-    $targets = @(Get-ZapretTestTargets)
+    $targets = @($script:TargetSnapshot)
     Send-Event 'Log' @{ Message = "Профиль / режим: $ProfileName. Целей: $($targets.Count). Режим: $Mode." }
     Send-Event 'Status' @{ Message = "${ProfileName}: подготовка $($targets.Count) параллельных проверок..." }
 
@@ -154,6 +155,8 @@ $cancelled = $false
 $comparisonResults = New-Object 'System.Collections.Generic.List[object]'
 
 try {
+    if (Test-Cancelled) { $cancelled = $true }
+    else {
     switch ($Operation) {
         'System' {
             Send-Event 'Status' @{ Message = 'Системная диагностика...' }
@@ -202,9 +205,11 @@ try {
         'Compare' {
             $allPaths = @($StrategyPaths | Where-Object { $_ })
             $seenHashes = @{}
+            $strategyHashes = @{}
             $uniquePaths = New-Object 'System.Collections.Generic.List[string]'
             foreach ($path in $allPaths) {
                 $hash = Get-ZapretStrategyFingerprint -Path $path
+                $strategyHashes[[IO.Path]::GetFullPath($path)] = $hash
                 $profile = [System.IO.Path]::GetFileNameWithoutExtension($path)
                 if ($seenHashes.ContainsKey($hash)) {
                     Send-Event 'StrategyDuplicate' @{ Profile=$profile; DuplicateOf=$seenHashes[$hash]; Hash=$hash }
@@ -234,6 +239,7 @@ try {
                 Send-Event 'Log' @{ Message = "=== БЫСТРО $strategyIndex/$($paths.Count): $($strategy.BaseName) ===" }
 
                 try {
+                    if ((Get-ZapretStrategyFingerprint $strategy.FullName) -ne $strategyHashes[$strategy.FullName]) { throw 'BAT изменён во время сравнения; результат не учитывается как успешный.' }
                     $startupWatch = [Diagnostics.Stopwatch]::StartNew()
                     Set-ZapretComparisonStrategy -StrategyPath $strategy.FullName -Session $comparisonSession | Out-Null
                     $startupWatch.Stop()
@@ -244,7 +250,7 @@ try {
                 } catch {
                     $reason = $_.Exception.Message
                     Send-Event 'Log' @{ Message = "[$($strategy.BaseName)] Не удалось запустить стратегию: $reason" }
-                    foreach ($target in @(Get-ZapretTestTargets)) {
+                    foreach ($target in @($script:TargetSnapshot)) {
                         $failed = New-FailedProbeResult -ProfileName $strategy.BaseName -Target $target -Reason ('Стратегия не запущена: ' + $reason)
                         $failed | Add-Member -NotePropertyName ValidationStage -NotePropertyValue 'Fast' -Force
                         $failed | Add-Member -NotePropertyName Round -NotePropertyValue 0 -Force
@@ -277,6 +283,7 @@ try {
                         Send-Event 'StrategyStart' @{ Profile=$strategy.BaseName; Index=$finalistIndex; Total=$finalists.Count; Phase='Precision' }
                         Send-Event 'Status' @{ Message="Точная проверка $finalistIndex/$($finalists.Count): $($strategy.BaseName)" }
                         try {
+                            if ((Get-ZapretStrategyFingerprint $strategy.FullName) -ne $strategyHashes[$strategy.FullName]) { throw 'BAT изменён во время сравнения; результат не учитывается как успешный.' }
                             $startupWatch = [Diagnostics.Stopwatch]::StartNew()
                             Set-ZapretComparisonStrategy -StrategyPath $strategy.FullName -Session $comparisonSession | Out-Null
                             $startupWatch.Stop()
@@ -287,7 +294,16 @@ try {
                                 foreach ($result in $profileResults) { [void]$comparisonResults.Add($result) }
                             }
                         } catch {
-                            Send-Event 'Error' @{ Message="Точная проверка $($strategy.BaseName) не выполнена: $($_.Exception.Message)" }
+                            $reason = $_.Exception.Message
+                            Send-Event 'Error' @{ Message="Точная проверка $($strategy.BaseName) не выполнена: $reason" }
+                            foreach ($target in @($script:TargetSnapshot)) {
+                                $failed = New-FailedProbeResult -ProfileName $strategy.BaseName -Target $target -Reason $reason
+                                $failed | Add-Member -NotePropertyName ValidationStage -NotePropertyValue 'Precision'
+                                $failed | Add-Member -NotePropertyName Round -NotePropertyValue 0
+                                $failed | Add-Member -NotePropertyName StartupMs -NotePropertyValue $null
+                                [void]$comparisonResults.Add($failed)
+                                Send-Event 'NetworkResult' @{ Data=$failed; Completed=0; Total=0; Stage='Precision'; Round=0 }
+                            }
                         }
                     }
                 }
@@ -296,6 +312,7 @@ try {
             $cancelled = (Test-Cancelled) -or $cancelled
             Send-Event 'Tab' @{ Index = 1 }
         }
+    }
     }
 } catch {
     Send-Event 'Error' @{ Message = $_.Exception.Message }

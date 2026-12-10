@@ -2,9 +2,8 @@
 param([string]$Root = '')
 
 $ErrorActionPreference = 'Stop'
-$script:UiVersion = '0.4.26'
+$script:UiVersion = '2.0.0'
 $script:RepoUrl = 'https://github.com/Flowseal/zapret-discord-youtube'
-$script:ReleasesUrl = 'https://github.com/Flowseal/zapret-discord-youtube/releases/latest'
 
 function Get-LaunchRoot {
     if ($Root) { return $Root }
@@ -16,7 +15,7 @@ function Start-ElevatedHidden {
     $scriptArg = '"' + $PSCommandPath.Replace('"', '\"') + '"'
     $rootArg = '"' + $TargetRoot.Replace('"', '\"') + '"'
     $arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File $scriptArg -Root $rootArg"
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden | Out-Null
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden | Out-Null
 }
 
 Import-Module (Join-Path $PSScriptRoot 'ZapretUI.Core.psm1') -Force
@@ -25,6 +24,17 @@ Initialize-ZapretContext -Root (Get-LaunchRoot) | Out-Null
 if (-not (Test-IsAdministrator)) {
     Start-ElevatedHidden -TargetRoot (Get-LaunchRoot)
     exit
+}
+
+$script:InstanceMutex = [Threading.Mutex]::new($false, ('Local\ZapretUI-' + (Get-ZapretProjectIdentity)))
+$script:OwnsInstanceMutex = $false
+try { $script:OwnsInstanceMutex = $script:InstanceMutex.WaitOne(0) }
+catch [Threading.AbandonedMutexException] { $script:OwnsInstanceMutex = $true }
+if (-not $script:OwnsInstanceMutex) {
+    Add-Type -AssemblyName PresentationFramework
+    [Windows.MessageBox]::Show('ZapretUI для этого каталога уже запущен.', 'ZapretUI') | Out-Null
+    $script:InstanceMutex.Dispose()
+    return
 }
 
 $missing = @(Test-ZapretLayout)
@@ -47,7 +57,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Zapret UI" Width="1200" Height="780" MinWidth="1040" MinHeight="680"
+        Title="Zapret UI" Width="1240" Height="840" MinWidth="1040" MinHeight="680"
         WindowStartupLocation="CenterScreen" Background="#0C1014" Foreground="#E7EDF3"
         FontFamily="JetBrains Mono, Consolas, Segoe UI" FontSize="12">
     <Window.Resources>
@@ -76,6 +86,86 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
         <SolidColorBrush x:Key="WarningBrush" Color="#F3C969"/>
         <SolidColorBrush x:Key="ErrorBrush" Color="#F2777A"/>
         <SolidColorBrush x:Key="InfoBrush" Color="#65B7FF"/>
+
+        <SolidColorBrush x:Key="{x:Static SystemColors.ControlBrushKey}" Color="#101820"/>
+
+        <Style x:Key="UiScrollPageButton" TargetType="RepeatButton">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="IsTabStop" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RepeatButton">
+                        <Border Background="Transparent"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="UiScrollThumb" TargetType="Thumb">
+            <Setter Property="Background" Value="#4B7189"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border x:Name="ScrollThumb" Background="{TemplateBinding Background}" CornerRadius="4" Margin="2"/>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ScrollThumb" Property="Background" Value="#0891B2"/>
+                            </Trigger>
+                            <Trigger Property="IsDragging" Value="True">
+                                <Setter TargetName="ScrollThumb" Property="Background" Value="#22C7E8"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ScrollBar">
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Width" Value="12"/>
+            <Setter Property="Height" Value="Auto"/>
+            <Setter Property="Background" Value="#101820"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Border x:Name="ScrollRail" Background="{TemplateBinding Background}" CornerRadius="6">
+                            <Track x:Name="PART_Track" Orientation="{TemplateBinding Orientation}"
+                                   Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
+                                   Value="{Binding Value, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
+                                   ViewportSize="{TemplateBinding ViewportSize}" IsDirectionReversed="True">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton x:Name="ScrollPageBefore" Style="{StaticResource UiScrollPageButton}" Command="{x:Static ScrollBar.PageUpCommand}"/>
+                                </Track.DecreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Style="{StaticResource UiScrollThumb}"/>
+                                </Track.Thumb>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton x:Name="ScrollPageAfter" Style="{StaticResource UiScrollPageButton}" Command="{x:Static ScrollBar.PageDownCommand}"/>
+                                </Track.IncreaseRepeatButton>
+                            </Track>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Orientation" Value="Horizontal">
+                                <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False"/>
+                                <Setter TargetName="ScrollPageBefore" Property="Command" Value="{x:Static ScrollBar.PageLeftCommand}"/>
+                                <Setter TargetName="ScrollPageAfter" Property="Command" Value="{x:Static ScrollBar.PageRightCommand}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="ScrollRail" Property="Opacity" Value="0.35"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="Orientation" Value="Horizontal">
+                    <Setter Property="Width" Value="Auto"/>
+                    <Setter Property="Height" Value="12"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
 
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
@@ -238,7 +328,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                             </ToggleButton>
                             <Popup x:Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" PopupAnimation="Fade" Focusable="False">
                                 <Border Background="#111922" BorderBrush="#314555" BorderThickness="1" CornerRadius="7" MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="300" Margin="0,3,0,0">
-                                    <ScrollViewer Margin="2" SnapsToDevicePixels="True">
+                                    <ScrollViewer Margin="2" SnapsToDevicePixels="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                         <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
                                     </ScrollViewer>
                                 </Border>
@@ -489,7 +579,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                                 <StackPanel><TextBlock Text="Служба" Foreground="{StaticResource MutedBrush}"/><StackPanel Orientation="Horizontal" Margin="0,8,0,0"><Ellipse Name="DotService" Width="8" Height="8" Fill="{StaticResource MutedBrush}" Margin="0,0,8,0"/><TextBlock Name="TxtServiceStatus" Text="..." FontSize="15" FontWeight="SemiBold"/></StackPanel></StackPanel>
                             </Border>
                             <Border Style="{StaticResource SmallCard}">
-                                <StackPanel><TextBlock Text="winws" Foreground="{StaticResource MutedBrush}"/><StackPanel Orientation="Horizontal" Margin="0,8,0,0"><Ellipse Name="DotProcess" Width="8" Height="8" Fill="{StaticResource MutedBrush}" Margin="0,0,8,0"/><TextBlock Name="TxtProcessStatus" Text="..." FontSize="15" FontWeight="SemiBold"/></StackPanel></StackPanel>
+                                <StackPanel><TextBlock Text="winws / winws2" Foreground="{StaticResource MutedBrush}"/><StackPanel Orientation="Horizontal" Margin="0,8,0,0"><Ellipse Name="DotProcess" Width="8" Height="8" Fill="{StaticResource MutedBrush}" Margin="0,0,8,0"/><TextBlock Name="TxtProcessStatus" Text="..." FontSize="15" FontWeight="SemiBold"/></StackPanel></StackPanel>
                             </Border>
                             <Border Style="{StaticResource Card}" Margin="0">
                                 <StackPanel>
@@ -571,6 +661,31 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                         </Border>
 
                         <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="Порты Game Filter" FontSize="15" FontWeight="SemiBold"/>
+                                    <TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Задаёт порты, для которых Game Filter применяет выбранную стратегию к игровому и другому трафику. Диапазоны TCP и UDP настраиваются отдельно.&#10;&#10;По умолчанию: 1024-65535. Можно указать порты и диапазоны через запятую, например 443,1024-1934,1936-65535. Допустимы значения от 1 до 65535.&#10;&#10;Используются только диапазоны протоколов, включённых в Game Filter. При disabled значения сохраняются для последующего включения.&#10;&#10;Нажмите «Применить изменения», чтобы записать настройки и перезапустить активную стратегию."/>
+                                </StackPanel>
+                                <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                    <StackPanel Margin="0,0,10,0"><TextBlock Text="TCP" Margin="0,0,0,6"/><TextBox Name="TxtGameTCPRange" Text="1024-65535" MaxLength="512"/></StackPanel>
+                                    <StackPanel Grid.Column="1" Margin="10,0,0,0"><TextBlock Text="UDP" Margin="0,0,0,6"/><TextBox Name="TxtGameUDPRange" Text="1024-65535" MaxLength="512"/></StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}">
+                            <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="260"/></Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,20,0" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="YouTube WS" FontSize="15" FontWeight="SemiBold"/>
+                                        <TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Дополнительная обработка TCP-соединений к googlevideo.com — серверам, с которых YouTube загружает видео. Использует настройку TCP-окна и обработку начала TLS-соединения.&#10;&#10;disabled — дополнительная обработка выключена.&#10;ws-disorder — разделение и изменение порядка фрагментов ClientHello; штатный режим при отсутствии настройки.&#10;ws-disorder2 — другой набор точек разделения.&#10;ws-fake — добавление fake-пакета вместе с разделением и изменением порядка фрагментов.&#10;&#10;Если видео не загружается или зависает, можно попробовать другой режим. Нажмите «Применить изменения» для перезапуска активной стратегии."/>
+                                    </StackPanel>
+                                </StackPanel>
+                                <ComboBox Name="CmbYoutubeWS" Grid.Column="1" SelectedValuePath="Tag" VerticalAlignment="Center"><ComboBoxItem Tag="disabled">disabled</ComboBoxItem><ComboBoxItem Tag="ws-fake">ws-fake</ComboBoxItem><ComboBoxItem Tag="ws-disorder">ws-disorder</ComboBoxItem><ComboBoxItem Tag="ws-disorder2">ws-disorder2</ComboBoxItem></ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}">
                             <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="260"/></Grid.ColumnDefinitions>
                                 <StackPanel Margin="0,0,20,0" VerticalAlignment="Center">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -596,7 +711,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                             <StackPanel>
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock Text="Replace active fakes" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                    <TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Заменяет используемый fake-файл на другой файл из папки bin.&#10;&#10;Fake-файл содержит данные, которые winws отправляет при обработке трафика, чтобы затруднить распознавание соединения системой DPI.&#10;&#10;Выберите варианты для Discord и Game Filter, затем нажмите общую кнопку «Применить изменения». Можно изменить один параметр или несколько сразу. Изменение действует для последующих запусков стратегии.&#10;&#10;Если голосовые каналы, игра или нужный сервис по-прежнему не работают, появляются обрывы либо результат диагностики не улучшился, попробуйте другой fake-файл или верните предыдущий вариант."/>
+                                    <TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Заменяет используемый fake-файл на другой файл из папки bin.&#10;&#10;Fake-файл содержит данные, которые движок zapret отправляет при обработке трафика, чтобы затруднить распознавание соединения системой DPI.&#10;&#10;Выберите варианты для Discord и Game Filter, затем нажмите общую кнопку «Применить изменения». Можно изменить один параметр или несколько сразу. Изменение действует для последующих запусков стратегии.&#10;&#10;Если голосовые каналы, игра или нужный сервис по-прежнему не работают, появляются обрывы либо результат диагностики не улучшился, попробуйте другой fake-файл или верните предыдущий вариант."/>
                                 </StackPanel>
                                 <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
                                     <StackPanel Margin="0,0,10,0"><TextBlock Text="Discord" Margin="0,0,0,6"/><ComboBox Name="CmbDiscordFake" DisplayMemberPath="Name"/></StackPanel>
@@ -678,9 +793,11 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 
                             <Grid Grid.Row="1">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                <StackPanel Margin="0,0,12,0"><TextBlock Text="Стратегия для проверки" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5"/><ComboBox Name="CmbTestStrategy" ItemTemplate="{StaticResource StrategyNameTemplate}" TextSearch.TextPath="DisplayName"/></StackPanel>
-                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom"><Button Name="BtnSelectedTests" Style="{StaticResource ButtonBase}" Content="Проверить"/><TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Временно применяет выбранную BAT-стратегию.&#10;&#10;Затем проверяет сетевые цели и собирает показатели задержки и доступности.&#10;&#10;После завершения исходная конфигурация восстанавливается."/></StackPanel>
-                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,0"><Button Name="BtnCompareStrategies" Style="{StaticResource ButtonBase}" Content="Проверить все стратегии"/><TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Сначала быстро проверяет все обнаруженные BAT-стратегии.&#10;&#10;Затем несколько раз перепроверяет лучшие профили с более точными таймаутами и измерениями.&#10;&#10;Рейтинг учитывает доступность, стабильность, Discord, YouTube, задержку, потери и время запуска. Проверку можно остановить."/></StackPanel>
+                                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="Стратегия для проверки" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5"/>
+                                <ComboBox Name="CmbTestStrategy" Grid.Row="1" ItemTemplate="{StaticResource StrategyNameTemplate}" TextSearch.TextPath="DisplayName" Margin="0,0,12,0"/>
+                                <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><Button Name="BtnSelectedTests" Style="{StaticResource ButtonBase}" Content="Проверить" Height="36" Margin="0,0,8,0"/><TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Временно применяет выбранную BAT-стратегию.&#10;&#10;Затем проверяет сетевые цели и собирает показатели задержки и доступности.&#10;&#10;После завершения исходная конфигурация восстанавливается."/></StackPanel>
+                                <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0"><Button Name="BtnCompareStrategies" Style="{StaticResource ButtonBase}" Content="Проверить все стратегии" Height="36" Margin="0,0,8,0"/><TextBlock Style="{StaticResource InfoIcon}" Text="🛈" Tag="Сначала быстро проверяет все обнаруженные BAT-стратегии.&#10;&#10;Затем несколько раз перепроверяет лучшие профили с более точными таймаутами и измерениями.&#10;&#10;Рейтинг учитывает доступность, стабильность, Discord, YouTube, задержку, потери и время запуска. Проверку можно остановить."/></StackPanel>
                             </Grid>
                         </Grid>
                     </Border>
@@ -756,7 +873,17 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 <Grid Margin="24,20,24,20">
                     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
                     <StackPanel Grid.Row="0"><TextBlock Text="Обновления" FontSize="24" FontWeight="Bold" Margin="0,0,0,14"/></StackPanel>
-                    <WrapPanel Grid.Row="1" Margin="0,0,0,8"><Button Name="BtnUpdateIpset" Style="{StaticResource PrimaryButton}" Content="Обновить IPSet List"/><Button Name="BtnHostsUpdate" Style="{StaticResource ButtonBase}" Content="Обновить Hosts File"/><Button Name="BtnHostsReset" Style="{StaticResource ButtonBase}" Content="Сбросить Hosts File"/><Button Name="BtnCheckVersion" Style="{StaticResource ButtonBase}" Content="Версия GitHub"/></WrapPanel>
+                    <DockPanel Grid.Row="1" Margin="0,0,0,8" LastChildFill="True">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="16,0,0,0">
+                            <Button Name="BtnCheckUiVersion" Style="{StaticResource ButtonBase}" Content="Версия UI"/>
+                            <Button Name="BtnCheckVersion" Style="{StaticResource ButtonBase}" Content="Версия ZAPRET" Margin="0,0,0,8"/>
+                        </StackPanel>
+                        <WrapPanel>
+                            <Button Name="BtnUpdateIpset" Style="{StaticResource PrimaryButton}" Content="Обновить IPSet List"/>
+                            <Button Name="BtnHostsUpdate" Style="{StaticResource ButtonBase}" Content="Обновить Hosts File"/>
+                            <Button Name="BtnHostsReset" Style="{StaticResource ButtonBase}" Content="Сбросить Hosts File"/>
+                        </WrapPanel>
+                    </DockPanel>
                     <TextBox Name="TxtUpdateOutput" Grid.Row="2" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontSize="11.5"/>
                 </Grid>
             </TabItem>
@@ -784,6 +911,13 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 $reader = New-Object System.Xml.XmlNodeReader -ArgumentList $xaml
 $window = [Windows.Markup.XamlReader]::Load($reader)
 
+# Увеличенный начальный размер ограничен доступной областью экрана.
+$workArea = [System.Windows.SystemParameters]::WorkArea
+$window.MinWidth = [Math]::Min($window.MinWidth, $workArea.Width)
+$window.MinHeight = [Math]::Min($window.MinHeight, $workArea.Height)
+$window.Width = [Math]::Min($window.Width, $workArea.Width)
+$window.Height = [Math]::Min($window.Height, $workArea.Height)
+
 function Find-Control([string]$Name) { $window.FindName($Name) }
 function Get-Brush([string]$Name) { $window.Resources[$Name] }
 
@@ -794,6 +928,9 @@ $cmbStrategies = Find-Control 'CmbStrategies'
 $cmbEditorStrategy = Find-Control 'CmbEditorStrategy'
 $cmbTestStrategy = Find-Control 'CmbTestStrategy'
 $cmbGameFilter = Find-Control 'CmbGameFilter'
+$txtGameTCPRange = Find-Control 'TxtGameTCPRange'
+$txtGameUDPRange = Find-Control 'TxtGameUDPRange'
+$cmbYoutubeWS = Find-Control 'CmbYoutubeWS'
 $cmbIpsetMode = Find-Control 'CmbIpsetMode'
 $chkUpdateCheck = Find-Control 'ChkUpdateCheck'
 $cmbDiscordFake = Find-Control 'CmbDiscordFake'
@@ -830,6 +967,16 @@ $infoPopup = Find-Control 'InfoPopup'
 $txtInfoPopup = Find-Control 'TxtInfoPopup'
 $script:VersionStatus = $null
 $script:RefreshingControls = $false
+$script:VersionWorker = $null
+$script:UiActionInProgress = $false
+$script:CloseAfterDiagnostics = $false
+$script:SettingsSnapshot = @()
+$script:ListFingerprint = $null
+$script:ListOriginalText = ''
+$script:ListLoadedPath = $null
+$script:ListLoadedName = $null
+$script:ListSelectionGuard = $false
+$script:StrategyEditorFingerprint = $null
 $script:SettingsDirty = $false
 $script:StrategyEditorLoading = $false
 $script:StrategyEditorOriginalText = ''
@@ -841,6 +988,9 @@ $script:BestStrategyName = $null
 $script:BestStrategyPath = $null
 $script:CurrentZapretState = $null
 $script:ActiveGameFilterMode = $null
+$script:ActiveGameTCPRange = '1024-65535'
+$script:ActiveGameUDPRange = '1024-65535'
+$script:ActiveYoutubeWSMode = $null
 $script:ActiveIpsetMode = $null
 $script:ActiveUpdateCheckEnabled = $false
 $script:ActiveDiscordFakeName = $null
@@ -857,7 +1007,7 @@ $script:Preferences = [ordered]@{ LastStrategy=''; LastList='' }
 $stateReadPath = if (Test-Path -LiteralPath $configPath) { $configPath } elseif (Test-Path -LiteralPath $legacyConfigPath) { $legacyConfigPath } else { $null }
 if ($stateReadPath) {
     try {
-        $loaded = Get-Content -LiteralPath $stateReadPath -Raw | ConvertFrom-Json
+        $loaded = Get-Content -LiteralPath $stateReadPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($loaded.LastStrategy) { $script:Preferences.LastStrategy = [string]$loaded.LastStrategy }
         if ($loaded.LastList) { $script:Preferences.LastList = [string]$loaded.LastList }
     } catch {}
@@ -865,7 +1015,7 @@ if ($stateReadPath) {
 
 function Save-Preferences {
     if (-not (Test-Path -LiteralPath $stateRoot)) { New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null }
-    $script:Preferences | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
+    Write-Utf8Text -Path $configPath -Content ($script:Preferences | ConvertTo-Json)
 }
 
 function Pump-Ui {
@@ -965,6 +1115,11 @@ function Show-Info([string]$Title, [string]$Message) {
 }
 
 function Invoke-UiAction([string]$Message, [scriptblock]$Action) {
+    if ($script:DiagnosticWorker -or $script:UiActionInProgress) {
+        Show-Info 'Операция выполняется' 'Дождитесь завершения текущей операции или остановите диагностику.'
+        return
+    }
+    $script:UiActionInProgress = $true
     Write-ZapretUiLog -Category 'UI' -Message ("Начало операции: $Message") | Out-Null
     try {
         Set-Status $Message $true
@@ -975,7 +1130,7 @@ function Invoke-UiAction([string]$Message, [scriptblock]$Action) {
         Write-ZapretUiLog -Level 'ERROR' -Category 'UI' -Message ("Ошибка операции '$Message': $($_.Exception.Message)") | Out-Null
         Show-Error 'Ошибка' $_.Exception.Message
         Set-Status ('Ошибка: ' + $_.Exception.Message) $false
-    }
+    } finally { $script:UiActionInProgress = $false }
 }
 
 function Get-SelectedStrategy([System.Windows.Controls.ComboBox]$Combo) {
@@ -1230,6 +1385,7 @@ function Refresh-State {
         'Broken' { 'Повреждена' }
         default { 'Не установлена' }
     }
+    if (-not $state.ServiceOwned) { $serviceLabel = 'Другой каталог' }
     (Find-Control 'TxtServiceStatus').Text = $serviceLabel
     (Find-Control 'TxtProcessStatus').Text = if ($state.WinwsRunning) { 'Running' } else { 'Stopped' }
 
@@ -1266,10 +1422,21 @@ function Refresh-State {
 
     $btnRemove.IsEnabled = $state.ServiceKeyPresent
     Update-StrategySelectionUi -State $state
+    if (-not $state.ServiceOwned) {
+        foreach ($control in @($btnInstall,$btnRemove,$btnRestart,$btnStartManual,$btnStopManual)) { $control.IsEnabled = $false }
+    }
 
     # Потенциально тяжёлые настройки читаются один раз при полном обновлении.
     # Обычный выбор в ComboBox использует кэш и не блокирует поток интерфейса.
-    $script:ActiveGameFilterMode = Get-GameFilterMode
+    $gameSettings = Get-GameFilterSettings
+    $script:ActiveGameFilterMode = $gameSettings.Mode
+    $script:ActiveGameTCPRange = $gameSettings.TCP
+    $script:ActiveGameUDPRange = $gameSettings.UDP
+    $script:ActiveYoutubeWSMode = Get-YoutubeWSMode
+    $hasV2 = Test-Path -LiteralPath (Get-ZapretPath 'bin\winws2.exe')
+    $txtGameTCPRange.IsEnabled = $hasV2
+    $txtGameUDPRange.IsEnabled = $hasV2
+    $cmbYoutubeWS.IsEnabled = $hasV2
     $script:ActiveIpsetMode = Get-IpsetMode
     $script:ActiveUpdateCheckEnabled = [bool](Get-UpdateCheckEnabled)
 
@@ -1277,6 +1444,9 @@ function Refresh-State {
     try {
         if (-not $script:SettingsDirty) {
             $cmbGameFilter.SelectedValue = $script:ActiveGameFilterMode
+            $txtGameTCPRange.Text = $script:ActiveGameTCPRange
+            $txtGameUDPRange.Text = $script:ActiveGameUDPRange
+            $cmbYoutubeWS.SelectedValue = $script:ActiveYoutubeWSMode
             $cmbIpsetMode.SelectedValue = $script:ActiveIpsetMode
         }
         $chkUpdateCheck.IsChecked = $script:ActiveUpdateCheckEnabled
@@ -1294,10 +1464,12 @@ function Refresh-State {
     (Find-Control 'TxtStatusIpset').Text = $script:ActiveIpsetMode
     (Find-Control 'TxtStatusUpdateCheck').Text = if ($script:ActiveUpdateCheckEnabled) { 'enabled' } else { 'disabled' }
     (Find-Control 'TxtCheckedProfile').Text = Get-ZapretActiveProfileName
+    if (-not $script:SettingsDirty) { $script:SettingsSnapshot = @(Get-ZapretSettingsSnapshot) }
     Refresh-ManualDescription
 }
 
 function Start-ZapretAutomaticUpdate {
+    if ((Get-ListEditorIsDirty) -or (Get-StrategyEditorIsDirty)) { throw 'Сохраните или отмените изменения в редакторах перед обновлением.' }
     if (-not $script:VersionStatus -or -not $script:VersionStatus.UpdateAvailable) {
         throw 'Доступное обновление не найдено.'
     }
@@ -1330,7 +1502,7 @@ function Start-ZapretAutomaticUpdate {
         ) -join ' '
 
         Write-ZapretUiLog -Category 'Update' -Message ("Запущено автоматическое обновление zapret: $($script:VersionStatus.Local) -> $($script:VersionStatus.Latest)") | Out-Null
-        $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru -ErrorAction Stop
 
         # Основное окно закрывается только после появления отдельного окна обновления.
         if (-not $readyEvent.WaitOne([TimeSpan]::FromSeconds(12))) {
@@ -1347,10 +1519,55 @@ function Start-ZapretAutomaticUpdate {
     }
 }
 
-function Refresh-VersionStatus {
-    try { $script:VersionStatus = Get-ZapretVersionStatus }
-    catch { $script:VersionStatus = [PSCustomObject]@{Local=Get-ZapretLocalVersion;Latest=$null;ReleaseUrl=$null;UpToDate=$false;UpdateAvailable=$false;LocalIsNewer=$false} }
+function Stop-VersionStatusCheck {
+    if (-not $script:VersionWorker) { return }
+    $worker = $script:VersionWorker
+    $script:VersionWorker = $null
+    $worker.Timer.Stop()
+    try { $worker.PowerShell.Stop() } catch {}
+    $worker.PowerShell.Dispose()
+}
 
+function Start-VersionStatusCheck {
+    if ($script:VersionWorker) { return }
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript({
+        param($ModulePath,$Root)
+        $ErrorActionPreference='Stop'
+        Import-Module $ModulePath -Force -DisableNameChecking
+        Initialize-ZapretContext -Root $Root | Out-Null
+        Get-ZapretVersionStatus
+    }).AddArgument((Join-Path $PSScriptRoot 'ZapretUI.Core.psm1')).AddArgument((Get-ZapretRoot))
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(150)
+    $timer.Add_Tick({
+        $worker = $script:VersionWorker
+        if (-not $worker -or -not $worker.Async.IsCompleted) { return }
+        $worker.Timer.Stop()
+        $script:VersionWorker = $null
+        try {
+            $result = @($worker.PowerShell.EndInvoke($worker.Async))
+            if ($result.Count -gt 0) { $script:VersionStatus = $result[-1]; Set-VersionStatusView }
+        } catch { Write-ZapretUiLog -Level 'WARN' -Category 'Version' -Message $_.Exception.Message | Out-Null }
+        finally { $worker.PowerShell.Dispose() }
+    })
+    try {
+        $script:VersionWorker = [PSCustomObject]@{PowerShell=$ps;Timer=$timer;Async=$ps.BeginInvoke()}
+        $timer.Start()
+    } catch { $timer.Stop(); $ps.Dispose(); $script:VersionWorker=$null; throw }
+}
+
+function Refresh-VersionStatus {
+    param([switch]$LocalOnly)
+    Stop-VersionStatusCheck
+    $script:VersionStatus = [PSCustomObject]@{Local=Get-ZapretLocalVersion;Latest=$null;ReleaseUrl=$null;UpToDate=$false;UpdateAvailable=$false;LocalIsNewer=$false}
+    if (-not $LocalOnly) {
+        try { $script:VersionStatus = Get-ZapretVersionStatus } catch {}
+    }
+    Set-VersionStatusView
+}
+
+function Set-VersionStatusView {
     $button = Find-Control 'BtnVersion'
     $label = Find-Control 'TxtVersionButton'
     $logo = Find-Control 'GithubLogo'
@@ -1385,10 +1602,38 @@ function Refresh-ListInfo {
     $txtListInfo.Tag = Get-ZapretListDescription -Name $name
 }
 
+function Get-ListEditorIsDirty {
+    return [bool]($script:ListLoadedPath -and -not [string]::Equals([string]$txtListEditor.Text, [string]$script:ListOriginalText, [StringComparison]::Ordinal))
+}
+
+function Save-CurrentList {
+    if (-not $script:ListLoadedPath) { throw 'Список не загружен.' }
+    Save-ZapretList -Path $script:ListLoadedPath -Content $txtListEditor.Text -ExpectedFingerprint $script:ListFingerprint
+    $script:ListFingerprint = Get-ZapretBytesFingerprint ([Text.UTF8Encoding]::new($false).GetBytes([string]$txtListEditor.Text))
+    $script:ListOriginalText = [string]$txtListEditor.Text
+}
+
+function Confirm-ListEditorChanges {
+    if (-not (Get-ListEditorIsDirty)) { return $true }
+    $answer = [Windows.MessageBox]::Show($window, 'Сохранить изменения в текущем списке?', 'Несохранённые изменения', [Windows.MessageBoxButton]::YesNoCancel, [Windows.MessageBoxImage]::Question)
+    if ($answer -eq [Windows.MessageBoxResult]::Cancel) { return $false }
+    if ($answer -eq [Windows.MessageBoxResult]::Yes) {
+        try { Save-CurrentList } catch { Show-Error 'Список не сохранён' $_.Exception.Message; return $false }
+    }
+    return $true
+}
+
 function Load-SelectedList {
+    param([switch]$Force)
     if ($cmbListFiles.SelectedItem) {
+        if (-not $Force -and $cmbListFiles.SelectedItem -eq $script:ListLoadedName -and (Get-ListEditorIsDirty)) { return }
         $name = [string]$cmbListFiles.SelectedItem
-        $txtListEditor.Text = Read-ZapretList -Path (Get-SelectedListPath)
+        $loadedList = Read-ZapretTextSnapshot -Path (Get-SelectedListPath)
+        $txtListEditor.Text = $loadedList.Content
+        $script:ListFingerprint = $loadedList.Fingerprint
+        $script:ListOriginalText = $loadedList.Content
+        $script:ListLoadedPath = Get-SelectedListPath
+        $script:ListLoadedName = $name
         $script:Preferences.LastList = $name
         Refresh-ListInfo
         Save-Preferences
@@ -1453,7 +1698,9 @@ function Load-SelectedStrategyArgs {
     try {
         $content = ''
         if ($cmbEditorStrategy.SelectedItem) {
+            $script:StrategyEditorFingerprint = Get-ZapretStrategyFingerprint $cmbEditorStrategy.SelectedItem.FullName
             $content = [string](Get-StrategyArgumentText -Path $cmbEditorStrategy.SelectedItem.FullName)
+            if ((Get-ZapretStrategyFingerprint $cmbEditorStrategy.SelectedItem.FullName) -ne $script:StrategyEditorFingerprint) { throw 'BAT изменён во время чтения. Повторите открытие.' }
         }
         $txtStrategyArgs.Text = $content
         $script:StrategyEditorOriginalText = $content
@@ -1497,15 +1744,22 @@ function Test-StrategyEditorContent {
         [void]$warnings.Add('Обнаружены командные операторы &, |, < или >. Убедитесь, что они добавлены намеренно.')
     }
 
+    $allowedVariables = @('BIN','LISTS','LUA','GameFilter','GameFilterTCP','GameFilterUDP','YoutubeWSOptions','YoutubeWSProfile')
+    foreach ($variable in [regex]::Matches($Content, '%([A-Za-z_][A-Za-z0-9_]*)%')) {
+        if ($variable.Groups[1].Value -notin $allowedVariables) {
+            [void]$errors.Add("Неизвестная BAT-переменная: $($variable.Value)")
+        }
+    }
     $seenPaths = @{}
     $referencePatterns = @(
-        [PSCustomObject]@{ Pattern='(?i)%BIN%[\\/]?([^"\s\^]+)'; Base=(Get-ZapretPath 'bin') },
-        [PSCustomObject]@{ Pattern='(?i)%LISTS%[\\/]?([^"\s\^]+)'; Base=(Get-ZapretPath 'lists') },
-        [PSCustomObject]@{ Pattern='(?i)%~dp0((?:bin|lists)[\\/][^"\s\^]+)'; Base=(Get-ZapretRoot) }
+        [PSCustomObject]@{ Pattern='(?i)"%BIN%[\\/]?(?<path>[^"]+)"|%BIN%[\\/]?(?<path>[^"\s\^]+)'; Base=(Get-ZapretPath 'bin') },
+        [PSCustomObject]@{ Pattern='(?i)"%LUA%[\\/]?(?<path>[^"]+)"|%LUA%[\\/]?(?<path>[^"\s\^]+)'; Base=(Get-ZapretPath 'lua') },
+        [PSCustomObject]@{ Pattern='(?i)"%LISTS%[\\/]?(?<path>[^"]+)"|%LISTS%[\\/]?(?<path>[^"\s\^]+)'; Base=(Get-ZapretPath 'lists') },
+        [PSCustomObject]@{ Pattern='(?i)"%~dp0(?<path>(?:bin|lists|lua)[\\/][^"]+)"|%~dp0(?<path>(?:bin|lists|lua)[\\/][^"\s\^]+)'; Base=(Get-ZapretRoot) }
     )
     foreach ($entry in $referencePatterns) {
         foreach ($match in [regex]::Matches($Content, $entry.Pattern)) {
-            $relative = [string]$match.Groups[1].Value
+            $relative = [string]$match.Groups['path'].Value
             $relative = ($relative -replace '^["@]+', '') -replace '[,;]+$', ''
             if (-not $relative) { continue }
             try {
@@ -1522,7 +1776,7 @@ function Test-StrategyEditorContent {
         }
     }
     foreach ($missing in $missingFiles) {
-        [void]$warnings.Add("Не найден связанный файл: $missing")
+        [void]$errors.Add("Не найден связанный файл: $missing")
     }
 
     if ($errors.Count -eq 0) {
@@ -1580,6 +1834,7 @@ function Save-StrategyEditorChanges {
         [bool]$ShowSuccess = $true
     )
 
+    if ($script:DiagnosticWorker) { Show-Info 'Диагностика' 'Дождитесь завершения проверки перед записью BAT.'; return $false }
     $content = [string]$txtStrategyArgs.Text
     $validation = Test-StrategyEditorContent -StrategyItem $StrategyItem -Content $content -ExcludePath ([string]$StrategyItem.FullName)
     if (-not (Confirm-StrategyValidation -Validation $validation)) { return $false }
@@ -1597,7 +1852,8 @@ function Save-StrategyEditorChanges {
 
     try {
         Set-Status 'Запись стратегии...' $true
-        $backup = Set-StrategyArgumentText -Path $StrategyItem.FullName -Arguments $content
+        $backup = Set-StrategyArgumentText -Path $StrategyItem.FullName -Arguments $content -ExpectedFingerprint $script:StrategyEditorFingerprint
+        $script:StrategyEditorFingerprint = $validation.CandidateHash
         Write-ZapretUiLog -Category 'Strategies' -Message "Стратегия изменена: $($StrategyItem.FullName). Backup: $backup" | Out-Null
         if ($cmbEditorStrategy.SelectedItem -and [string]::Equals([string]$cmbEditorStrategy.SelectedItem.FullName, [string]$StrategyItem.FullName, [System.StringComparison]::OrdinalIgnoreCase)) {
             $script:StrategyEditorOriginalText = $content
@@ -1617,6 +1873,7 @@ function Save-StrategyEditorChanges {
 }
 
 function Save-StrategyEditorAsNew {
+    if ($script:DiagnosticWorker) { Show-Info 'Диагностика' 'Дождитесь завершения проверки перед записью BAT.'; return $false }
     if (-not $cmbEditorStrategy.SelectedItem) { Show-Error 'Стратегия' 'Выберите BAT-файл.'; return }
     $source = $cmbEditorStrategy.SelectedItem
     $defaultName = "$($source.BaseName) - copy.bat"
@@ -1703,82 +1960,15 @@ function Append-DiagnosticLog([string]$Message) {
     if ($txtDiagnosticLog.Text) { $txtDiagnosticLog.AppendText("`r`n$line") } else { $txtDiagnosticLog.Text = $line }
     $txtDiagnosticLog.ScrollToEnd()
     Write-ZapretUiLog -Category 'Diagnostics' -Message $Message | Out-Null
-    Pump-Ui
 }
 
 function Set-NetworkResults([object[]]$Results) { $gridNetwork.ItemsSource = $Results }
 function Set-SystemResults([object[]]$Results) { $gridSystem.ItemsSource = $Results }
 function Set-StrategyRanking([object[]]$Results) { $gridRanking.ItemsSource = $Results }
 
-function Invoke-ProfileNetworkChecks {
-    param(
-        [Parameter(Mandatory=$true)][string]$ProfileName,
-        [switch]$Append
-    )
 
-    $targets = @(Get-ZapretTestTargets)
-    $allResults = New-Object 'System.Collections.Generic.List[object]'
-    if ($Append -and $gridNetwork.ItemsSource) {
-        foreach ($existing in @($gridNetwork.ItemsSource)) { [void]$allResults.Add($existing) }
-    }
-    $profileResults = New-Object 'System.Collections.Generic.List[object]'
 
-    (Find-Control 'TxtCheckedProfile').Text = $ProfileName
-    Append-DiagnosticLog "Профиль / режим: $ProfileName. Целей: $($targets.Count)."
 
-    $index = 0
-    foreach ($target in $targets) {
-        $index++
-        Set-Status "[$index/$($targets.Count)] $ProfileName → $($target.Name)" $true
-        Append-DiagnosticLog "[$ProfileName] Проверка $($target.Name) ($($target.Host))..."
-        $result = Invoke-ZapretNetworkProbe -Target $target -ProfileName $ProfileName
-        [void]$profileResults.Add($result)
-        [void]$allResults.Add($result)
-        Set-NetworkResults $allResults.ToArray()
-        Append-DiagnosticLog "[$ProfileName] $($target.Name): $($result.Status), DNS=$($result.DNS) ($($result.DnsMs) ms), TCP=$($result.TCP) ($($result.TcpMs) ms), HTTP/TLS=$($result.HttpTls) code=$($result.HttpCode) ($($result.HttpMs) ms), RTT=$($result.AvgRttMs) ms [$($result.MinRttMs)-$($result.MaxRttMs)], loss=$($result.LossPercent)%"
-        if ($result.Details) { Append-DiagnosticLog ("  " + $result.Details) }
-    }
-
-    $array = $profileResults.ToArray()
-    $ok = @($array | Where-Object Status -eq 'OK').Count
-    $partial = @($array | Where-Object Status -eq 'PARTIAL').Count
-    $fail = @($array | Where-Object Status -eq 'FAIL').Count
-    $rtts = @($array | Where-Object { $null -ne $_.AvgRttMs } | ForEach-Object { [double]$_.AvgRttMs })
-    $avg = if ($rtts.Count -gt 0) { [math]::Round(($rtts | Measure-Object -Average).Average,1) } else { 'n/a' }
-    (Find-Control 'TxtDiagnosticSummary').Text = "Стратегия / режим: $ProfileName   •   OK: $ok   •   частично: $partial   •   ошибок: $fail   •   средний RTT: $avg ms"
-    Set-Status 'Проверка завершена' $false
-    return $array
-}
-
-function New-FailedStrategyResults {
-    param(
-        [Parameter(Mandatory=$true)][string]$ProfileName,
-        [Parameter(Mandatory=$true)][string]$Reason
-    )
-
-    $items = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($target in @(Get-ZapretTestTargets)) {
-        [void]$items.Add([PSCustomObject]@{
-            Profile = $ProfileName
-            Target = [string]$target.Name
-            Host = [string]$target.Host
-            DNS = 'N/A'
-            DnsMs = $null
-            TCP = 'N/A'
-            TcpMs = $null
-            HttpTls = 'N/A'
-            HttpCode = $null
-            HttpMs = $null
-            AvgRttMs = $null
-            MinRttMs = $null
-            MaxRttMs = $null
-            LossPercent = 100
-            Status = 'FAIL'
-            Details = 'Стратегия не запущена: ' + $Reason
-        })
-    }
-    return $items.ToArray()
-}
 
 function Update-StrategyRanking([object[]]$Results) {
     $analytics = @(Get-ZapretStrategyAnalytics -Results $Results)
@@ -1808,7 +1998,7 @@ function Update-StrategyRanking([object[]]$Results) {
     $script:BestStrategyPath = $null
     $btnApplyBestStrategy.IsEnabled = $false
 
-    if ($ranked.Count -gt 0) {
+    if ($ranked.Count -gt 0 -and ($ranked[0].OK + $ranked[0].Partial) -gt 0) {
         $best = $ranked[0]
         $strategyFile = Find-ZapretStrategyByProfileName -ProfileName ([string]$best.Strategy)
         if ($strategyFile) {
@@ -1821,24 +2011,13 @@ function Update-StrategyRanking([object[]]$Results) {
         $txtBestStrategy.Text = "Лучшая: $($best.Strategy)   •   оценка: $($best.Score)/100   •   успех: $($best.SuccessPercent)%   •   стабильность: $($best.StabilityPercent)%   •   Discord: $discordText   •   YouTube: $youtubeText"
         $txtBestStrategy.Foreground = Get-Brush 'SuccessBrush'
     } else {
-        $txtBestStrategy.Text = 'Нет данных для построения рейтинга.'
+        $txtBestStrategy.Text = 'Нет стратегии с подтверждённой доступностью. Применение недоступно.'
         $txtBestStrategy.Foreground = Get-Brush 'MutedBrush'
     }
     return $ranked.ToArray()
 }
 
-function Write-FilterTrace {
-    param(
-        [Parameter(Mandatory=$true)][string]$Step,
-        [string]$Details = '',
-        [ValidateSet('DEBUG','INFO','WARN','ERROR')][string]$Level = 'DEBUG'
-    )
-    $depth = 0
-    try { $depth = @(Get-PSCallStack).Count } catch {}
-    $message = "step=$Step; depth=$depth"
-    if ($Details) { $message += "; $Details" }
-    Write-ZapretUiLog -Level $Level -Category 'FilterTrace' -Message $message | Out-Null
-}
+
 
 function Test-SelectedFakeChanged {
     param(
@@ -1871,6 +2050,14 @@ function Get-PendingSettingChanges {
         ([string]$cmbGameFilter.SelectedValue -ne [string]$script:ActiveGameFilterMode)
     ) {
         [void]$changes.Add('Game Filter')
+    }
+
+    if ($txtGameTCPRange.Text.Replace(' ', '') -ne $script:ActiveGameTCPRange -or
+        $txtGameUDPRange.Text.Replace(' ', '') -ne $script:ActiveGameUDPRange) {
+        [void]$changes.Add('Порты Game Filter')
+    }
+    if ($cmbYoutubeWS.SelectedValue -and $cmbYoutubeWS.SelectedValue -ne $script:ActiveYoutubeWSMode) {
+        [void]$changes.Add('YouTube WS')
     }
 
     if (
@@ -1909,6 +2096,9 @@ function Reset-PendingSettings {
     $script:RefreshingControls = $true
     try {
         $cmbGameFilter.SelectedValue = $script:ActiveGameFilterMode
+        $txtGameTCPRange.Text = $script:ActiveGameTCPRange
+        $txtGameUDPRange.Text = $script:ActiveGameUDPRange
+        $cmbYoutubeWS.SelectedValue = $script:ActiveYoutubeWSMode
         $cmbIpsetMode.SelectedValue = $script:ActiveIpsetMode
 
         $cmbDiscordFake.SelectedItem = $null
@@ -1928,12 +2118,15 @@ function Reset-PendingSettings {
 $script:DiagnosticWorker = $null
 
 function Set-DiagnosticActionState([bool]$Idle) {
+    foreach ($name in @('NavStatus','NavSettings','NavLists','NavStrategy','NavUpdates','BtnVersion')) {
+        (Find-Control $name).IsEnabled = $Idle
+    }
     foreach ($name in @('BtnFullDiagnostics','BtnCurrentTests','BtnSystemChecks','BtnSelectedTests','BtnCompareStrategies')) {
         $control = Find-Control $name
         if ($control) { $control.IsEnabled = $Idle }
     }
     $btnStopDiagnostics.IsEnabled = -not $Idle
-    $btnStopDiagnostics.Content = if ($Idle) { 'Остановить' } else { 'Остановить' }
+    $btnStopDiagnostics.Content = 'Остановить'
     (Find-Control 'BtnClearResults').IsEnabled = $Idle
     $btnOpenLogs.IsEnabled = $true
     if (-not $Idle) { $btnApplyBestStrategy.IsEnabled = $false }
@@ -1953,6 +2146,7 @@ function Complete-DiagnosticWorker {
         Append-DiagnosticLog ('Ошибка фонового процесса: ' + $_.Exception.Message)
     }
 
+    foreach ($errorRecord in $worker.PowerShell.Streams.Error) { [void]$worker.Errors.Add([string]$errorRecord) }
     try { $worker.PowerShell.Dispose() } catch {}
     try { $worker.Runspace.Close() } catch {}
     try { $worker.Runspace.Dispose() } catch {}
@@ -1984,7 +2178,12 @@ function Complete-DiagnosticWorker {
     Set-DiagnosticActionState $true
     try { Refresh-State } catch {}
     $script:DiagnosticWorker = $null
-    $btnApplyBestStrategy.IsEnabled = ([bool]$script:BestStrategyPath -and -not $cancelled)
+    $btnApplyBestStrategy.IsEnabled = ([bool]$script:BestStrategyPath -and -not $cancelled -and $worker.Errors.Count -eq 0)
+    if ($script:CloseAfterDiagnostics) {
+        $script:CloseAfterDiagnostics = $false
+        if ($worker.Errors.Count -gt 0) { Show-Error 'Завершение диагностики' ($worker.Errors -join "`n") }
+        else { $window.Close() }
+    }
 }
 
 function Process-DiagnosticWorkerEvents {
@@ -2061,7 +2260,7 @@ function Start-DiagnosticWorker {
         [string[]]$StrategyPaths
     )
 
-    if ($script:DiagnosticWorker) {
+    if ($script:DiagnosticWorker -or $script:UiActionInProgress) {
         Show-Info 'Диагностика' 'Другая проверка уже выполняется.'
         return
     }
@@ -2233,7 +2432,16 @@ $cmbTestStrategy.Add_SelectionChanged({
     Refresh-ManualDescription
     Update-StrategySelectionUi
 })
-$cmbListFiles.Add_SelectionChanged({ Load-SelectedList; Refresh-ListInfo })
+$cmbListFiles.Add_SelectionChanged({
+    if ($script:ListSelectionGuard -or -not $cmbListFiles.SelectedItem) { return }
+    if ($cmbListFiles.SelectedItem -ne $script:ListLoadedName -and -not (Confirm-ListEditorChanges)) {
+        $script:ListSelectionGuard = $true
+        try { $cmbListFiles.SelectedItem = $script:ListLoadedName } finally { $script:ListSelectionGuard = $false }
+        return
+    }
+    Load-SelectedList
+    Refresh-ListInfo
+})
 $txtStrategyArgs.Add_TextChanged({ Update-StrategyEditorState })
 $txtStrategyArgs.Add_PreviewKeyDown({
     $eventArgs = $args[1]
@@ -2254,20 +2462,16 @@ $txtStrategyArgs.Add_PreviewKeyDown({
         $state = Get-ZapretServiceState
         if (-not $state.ServiceInstalled) { throw 'Служба zapret не установлена или повреждена.' }
         $selected = Get-SelectedStrategy $cmbStrategies
-        if ($state.Strategy -eq $selected.BaseName) {
-            Restart-ZapretService
-        } else {
-            Set-ZapretServiceStrategy -StrategyPath $selected.FullName | Out-Null
-        }
+        Set-ZapretServiceStrategy -StrategyPath $selected.FullName | Out-Null
         Refresh-State
     }
 })
 (Find-Control 'BtnRemove').Add_Click({
-    $a=[System.Windows.MessageBox]::Show($window,'Удалить службы zapret / WinDivert и остановить winws.exe?','Подтверждение',[System.Windows.MessageBoxButton]::YesNo,[System.Windows.MessageBoxImage]::Warning)
+    $a=[System.Windows.MessageBox]::Show($window,'Удалить службы zapret / WinDivert и остановить winws / winws2?','Подтверждение',[System.Windows.MessageBoxButton]::YesNo,[System.Windows.MessageBoxImage]::Warning)
     if ($a -eq [System.Windows.MessageBoxResult]::Yes) { Invoke-UiAction 'Удаление служб...' { Remove-ZapretServices; Refresh-State } }
 })
 (Find-Control 'BtnRefresh').Add_Click({ Invoke-UiAction 'Обновление статуса...' { Refresh-Strategies; Refresh-State; Refresh-VersionStatus } })
-(Find-Control 'BtnStartStandalone').Add_Click({ Invoke-UiAction 'Ручной запуск...' { $s=Get-SelectedStrategy $cmbStrategies; Start-ZapretStandalone -StrategyPath $s.FullName | Out-Null; Start-Sleep -Milliseconds 350; Refresh-State } })
+(Find-Control 'BtnStartStandalone').Add_Click({ Invoke-UiAction 'Ручной запуск...' { $s=Get-SelectedStrategy $cmbStrategies; Set-ZapretStandaloneStrategy -StrategyPath $s.FullName | Out-Null; Start-Sleep -Milliseconds 350; Refresh-State } })
 (Find-Control 'BtnStopStandalone').Add_Click({
     $state = Get-ZapretServiceState
     $selected = Get-SelectedStrategy $cmbStrategies
@@ -2284,23 +2488,27 @@ $txtStrategyArgs.Add_PreviewKeyDown({
 
     if ($strategyChanged) {
         Invoke-UiAction 'Применение стратегии и перезапуск ручного режима...' {
-            Stop-ZapretStandalone
-            Start-Sleep -Milliseconds 300
-            Start-ZapretStandalone -StrategyPath $selected.FullName | Out-Null
+            Set-ZapretStandaloneStrategy -StrategyPath $selected.FullName | Out-Null
             Start-Sleep -Milliseconds 350
             $updatedState = Get-ZapretServiceState
-            if (-not $updatedState.WinwsRunning) { throw 'winws.exe не запустился после применения стратегии.' }
+            if (-not $updatedState.WinwsRunning) { throw 'winws / winws2 не запустился после применения стратегии.' }
             Refresh-State
         }
     } else {
-        Invoke-UiAction 'Остановка winws.exe...' { Stop-ZapretStandalone; Refresh-State }
+        Invoke-UiAction 'Остановка winws / winws2...' { Stop-ZapretStandalone; Refresh-State }
     }
 })
 
 # Game Filter, IPSet Filter и fake-файлы только помечаются как изменённые.
 # Применение выполняется одной транзакцией и вызывает один перезапуск.
-foreach ($combo in @($cmbGameFilter, $cmbIpsetMode, $cmbDiscordFake, $cmbGameFake)) {
+foreach ($combo in @($cmbGameFilter, $cmbYoutubeWS, $cmbIpsetMode, $cmbDiscordFake, $cmbGameFake)) {
     $combo.Add_SelectionChanged({
+        if (-not $script:RefreshingControls) { Update-SettingsApplyState }
+    })
+}
+
+foreach ($textBox in @($txtGameTCPRange, $txtGameUDPRange)) {
+    $textBox.Add_TextChanged({
         if (-not $script:RefreshingControls) { Update-SettingsApplyState }
     })
 }
@@ -2334,7 +2542,8 @@ $btnApplySettings.Add_Click({
     $result = $null
 
     Invoke-UiAction 'Применение изменений...' {
-        $result = Apply-ZapretSettingsTransaction -GameFilterMode $gameMode -IpsetMode $ipsetMode -DiscordFakePath $discordPath -GameFakePath $gamePath -PreferredStrategyPath $preferred
+        Assert-ZapretSettingsSnapshot -Snapshot $script:SettingsSnapshot
+        $result = Apply-ZapretSettingsTransaction -GameFilterMode $gameMode -IpsetMode $ipsetMode -DiscordFakePath $discordPath -GameFakePath $gamePath -GameTCPRange $txtGameTCPRange.Text -GameUDPRange $txtGameUDPRange.Text -YoutubeWSMode ([string]$cmbYoutubeWS.SelectedValue) -PreferredStrategyPath $preferred
         $script:SettingsDirty = $false
         Refresh-State
         if ($result.Changed) {
@@ -2344,9 +2553,9 @@ $btnApplySettings.Add_Click({
     Update-SettingsApplyState
 })
 
-(Find-Control 'BtnSaveList').Add_Click({ Invoke-UiAction 'Сохранение списка...' { Save-ZapretList -Path (Get-SelectedListPath) -Content $txtListEditor.Text } })
-(Find-Control 'BtnReloadList').Add_Click({ Load-SelectedList; Set-Status 'Файл перечитан' $false })
-(Find-Control 'BtnOpenListsFolder').Add_Click({ Start-Process explorer.exe -ArgumentList ('"'+(Get-ZapretPath 'lists')+'"') })
+(Find-Control 'BtnSaveList').Add_Click({ Invoke-UiAction 'Сохранение списка...' { Save-CurrentList } })
+(Find-Control 'BtnReloadList').Add_Click({ if (Confirm-ListEditorChanges) { Load-SelectedList -Force; Set-Status 'Файл перечитан' $false } })
+(Find-Control 'BtnOpenListsFolder').Add_Click({ Start-Process (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ('"'+(Get-ZapretPath 'lists')+'"') })
 
 $btnSaveStrategy.Add_Click({
     if (-not $cmbEditorStrategy.SelectedItem) { Show-Error 'Стратегия' 'Выберите BAT-файл.'; return }
@@ -2359,7 +2568,7 @@ $btnReloadStrategy.Add_Click({
     Set-Status 'Изменения отменены' $false
 })
 $btnSaveStrategyAs.Add_Click({ Save-StrategyEditorAsNew })
-(Find-Control 'BtnOpenBackups').Add_Click({ $p=Get-ZapretUiBackupDirectory; Start-Process explorer.exe -ArgumentList ('"'+$p+'"') })
+(Find-Control 'BtnOpenBackups').Add_Click({ $p=Get-ZapretUiBackupDirectory; Start-Process (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ('"'+$p+'"') })
 
 (Find-Control 'BtnFullDiagnostics').Add_Click({
     Start-DiagnosticWorker -Operation Full
@@ -2487,7 +2696,29 @@ $btnStopDiagnostics.Add_Click({ Stop-DiagnosticWorker })
         }
     }
 })
-(Find-Control 'BtnCheckVersion').Add_Click({ Invoke-UiAction 'Проверка версии...' { Refresh-VersionStatus;$txtUpdateOutput.Text="Локальная версия: $($script:VersionStatus.Local)`r`nВерсия в репозитории: $($script:VersionStatus.Latest)`r`n`r`n"+$(if($script:VersionStatus.UpdateAvailable){'Доступно обновление.'}elseif($script:VersionStatus.UpToDate){'Версия актуальна.'}else{'Не удалось получить удалённую версию.'}) } })
+(Find-Control 'BtnCheckUiVersion').Add_Click({
+    Invoke-UiAction 'Проверка версии UI...' {
+        $result = Get-ZapretUiVersionStatus -LocalVersion $script:UiVersion
+        $latestText = if ($result.Latest) { $result.Latest } else { 'не получена' }
+        $message = if ($result.UpdateAvailable) { 'Доступно обновление ZapretUI.' }
+            elseif ($result.UpToDate) { 'Версия UI актуальна.' }
+            elseif ($result.LocalIsNewer) { 'Установленная версия UI новее опубликованной в репозитории.' }
+            else { "Не удалось проверить обновления UI.`r`n$($result.Error)" }
+        $txtUpdateOutput.Text = "ZapretUI`r`nЛокальная версия UI: $($result.Local)`r`nВерсия UI в репозитории: $latestText`r`n`r`n$message"
+    }
+})
+
+(Find-Control 'BtnCheckVersion').Add_Click({
+    Invoke-UiAction 'Проверка версии ZAPRET...' {
+        Refresh-VersionStatus
+        $latestText = if ($script:VersionStatus.Latest) { $script:VersionStatus.Latest } else { 'не получена' }
+        $message = if ($script:VersionStatus.UpdateAvailable) { 'Доступно обновление ZAPRET.' }
+            elseif ($script:VersionStatus.UpToDate) { 'Версия ZAPRET актуальна.' }
+            elseif ($script:VersionStatus.LocalIsNewer) { 'Установленная версия ZAPRET новее опубликованной.' }
+            else { 'Не удалось получить удалённую версию ZAPRET.' }
+        $txtUpdateOutput.Text = "ZAPRET`r`nЛокальная версия ZAPRET: $($script:VersionStatus.Local)`r`nВерсия ZAPRET в репозитории: $latestText`r`n`r`n$message"
+    }
+})
 
 (Find-Control 'BtnVersion').Add_Click({
     if ($script:VersionStatus -and $script:VersionStatus.UpdateAvailable) {
@@ -2509,12 +2740,33 @@ Refresh-Strategies
 Refresh-Lists
 Refresh-State
 Update-SettingsApplyState
-Refresh-VersionStatus
+Refresh-VersionStatus -LocalOnly
 Load-SelectedList
 Load-SelectedStrategyArgs
 $mainTabs.SelectedIndex=0
 $initial=Find-Control 'NavStatus';$initial.Background=New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromRgb(20,48,62));$initial.BorderBrush=New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromRgb(31,101,115))
-$window.Add_Loaded({ Register-InfoIcons -Parent $rootGrid })
+$window.Add_Loaded({ Register-InfoIcons -Parent $rootGrid; if (Get-UpdateCheckEnabled) { Start-VersionStatusCheck } })
 $window.Add_Deactivated({ Hide-InfoPopup })
-$window.Add_Closed({ if($script:DiagnosticWorker){$script:DiagnosticWorker.State.CancelRequested=$true}; Write-ZapretUiLog -Category 'Application' -Message 'Закрытие ZapretUI' | Out-Null; Hide-InfoPopup; Save-Preferences })
-[void]$window.ShowDialog()
+$window.Add_Closing({
+    param($sender, $eventArgs)
+    if ($script:DiagnosticWorker) {
+        $eventArgs.Cancel = $true
+        $script:CloseAfterDiagnostics = $true
+        Stop-DiagnosticWorker
+    } elseif ($script:UiActionInProgress) {
+        $eventArgs.Cancel = $true
+    } else {
+        if (Get-StrategyEditorIsDirty) {
+            $answer = [Windows.MessageBox]::Show($window, 'Сохранить изменения стратегии перед закрытием?', 'Несохранённые изменения', [Windows.MessageBoxButton]::YesNoCancel, [Windows.MessageBoxImage]::Question)
+            if ($answer -eq [Windows.MessageBoxResult]::Cancel) { $eventArgs.Cancel=$true; return }
+            if ($answer -eq [Windows.MessageBoxResult]::Yes -and -not (Save-StrategyEditorChanges -StrategyItem $cmbEditorStrategy.SelectedItem -AskConfirmation $false -ShowSuccess $false)) { $eventArgs.Cancel=$true; return }
+        }
+        if (-not (Confirm-ListEditorChanges)) { $eventArgs.Cancel=$true }
+    }
+})
+$window.Add_Closed({ Stop-VersionStatusCheck; Write-ZapretUiLog -Category 'Application' -Message 'Закрытие ZapretUI' | Out-Null; Hide-InfoPopup; Save-Preferences })
+try { [void]$window.ShowDialog() }
+finally {
+    if ($script:OwnsInstanceMutex) { $script:InstanceMutex.ReleaseMutex() }
+    $script:InstanceMutex.Dispose()
+}

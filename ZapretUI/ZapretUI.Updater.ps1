@@ -19,7 +19,7 @@ $logDirectory = Join-Path $uiDataRoot 'logs'
 $updateDirectory = Join-Path $uiDataRoot 'updates'
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $logPath = Join-Path $logDirectory ("ZapretUI-Update-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
-$workDirectory = Join-Path $updateDirectory ("update-$timestamp")
+$workDirectory = Join-Path $updateDirectory ("update-$timestamp-" + [guid]::NewGuid().ToString('N').Substring(0,8))
 $archivePath = Join-Path $workDirectory 'release.zip'
 $extractDirectory = Join-Path $workDirectory 'extracted'
 $preserveDirectory = Join-Path $workDirectory 'preserved'
@@ -258,7 +258,54 @@ $workerScript = {
 
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $script:serviceWasRunning = $false
+    $script:runtimeSnapshot = $null
+    $script:runtimeTouched = $false
+    $script:updateFileSnapshots = @{}
+    $script:updateWrittenHashes = @{}
+    $script:absentPreservedFlags = @()
+    $script:rollbackFailed = $false
+    $script:updateMutex = $null
+    $script:ownsUpdateMutex = $false
+
+    function Save-UpdateTargetSnapshot {
+        param([string]$Path)
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        if ($script:updateFileSnapshots.ContainsKey($fullPath)) { return }
+        $rootPrefix = [IO.Path]::GetFullPath($Root).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+        if (-not $fullPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Путь обновления вне корня: $fullPath" }
+        if ((Test-Path -LiteralPath $fullPath) -and -not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { throw "Вместо файла найден каталог: $fullPath" }
+        $saved = New-ZapretFileSnapshot $fullPath
+        $recovery = Join-Path $WorkDirectory 'rollback'
+        if ($saved.Exists) {
+            $backup = Join-Path (Join-Path $recovery 'files') $fullPath.Substring($rootPrefix.Length)
+            Write-ZapretFileBytes -Path $backup -Bytes ([byte[]]$saved.Bytes)
+        }
+        $script:updateFileSnapshots[$fullPath] = $saved
+        $manifest = @($script:updateFileSnapshots.Values | ForEach-Object {
+            [PSCustomObject]@{ RelativePath=$_.Path.Substring($rootPrefix.Length); Existed=$_.Exists; SHA256=$_.Fingerprint }
+        })
+        Write-Utf8Text -Path (Join-Path $recovery 'manifest.json') -Content (ConvertTo-Json -InputObject $manifest -Depth 4)
+    }
+
+    function Write-UpdateTargetFile {
+        param([string]$Source, [string]$Destination)
+        $fullPath = [IO.Path]::GetFullPath($Destination)
+        $bytes = [IO.File]::ReadAllBytes($Source)
+        $hash = Get-ZapretBytesFingerprint $bytes
+        $current = if (Test-Path -LiteralPath $fullPath -PathType Leaf) { Get-ZapretStrategyFingerprint $fullPath } else { $null }
+        if ($current -eq $hash) { return }
+        Save-UpdateTargetSnapshot $fullPath
+        $saved = $script:updateFileSnapshots[$fullPath]
+        $expected = if ($script:updateWrittenHashes.ContainsKey($fullPath)) { $script:updateWrittenHashes[$fullPath] } else { $saved.Fingerprint }
+        if ($current -ne $expected) { throw "Файл обновления изменён извне: $fullPath" }
+        Write-ZapretFileBytes -Path $fullPath -Bytes $bytes -ExpectedFingerprint $expected -CreateOnly:($null -eq $expected)
+        $script:updateWrittenHashes[$fullPath] = $hash
+    }
+
+    function Restore-UpdateTargetSnapshots {
+        $errors = @(Restore-ZapretWrittenFiles -Snapshots @($script:updateFileSnapshots.Values) -Journal $script:updateWrittenHashes)
+        if ($errors.Count) { throw ($errors -join '; ') }
+    }
 
     function Set-UpdateState {
         param(
@@ -337,7 +384,7 @@ $workerScript = {
     }
 
     function Download-ReleaseArchive {
-        param([string]$Url, [string]$Destination, [hashtable]$Headers)
+        param([string]$Url, [string]$Destination, [int]$ReadTimeoutSeconds = 30)
         Add-Type -AssemblyName System.Net.Http
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -352,8 +399,14 @@ $workerScript = {
         $inputStream = $null
         $outputStream = $null
         try {
-            $response = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
-            $response.EnsureSuccessStatusCode()
+            $headerTask = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+            $deadline = [DateTime]::UtcNow.AddSeconds($ReadTimeoutSeconds)
+            while (-not $headerTask.Wait(100)) {
+                Test-UpdateCancellation
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Тайм-аут ожидания ответа сервера обновлений.' }
+            }
+            $response = $headerTask.GetAwaiter().GetResult()
+            [void]$response.EnsureSuccessStatusCode()
             $total = [int64]0
             if ($response.Content.Headers.ContentLength) { $total = [int64]$response.Content.Headers.ContentLength }
             $State.TotalBytes = $total
@@ -365,7 +418,15 @@ $workerScript = {
             $downloaded = [int64]0
             $lastUiUpdate = [DateTime]::UtcNow
 
-            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            while ($true) {
+                $readTask = $inputStream.ReadAsync($buffer, 0, $buffer.Length)
+                $deadline = [DateTime]::UtcNow.AddSeconds($ReadTimeoutSeconds)
+                while (-not $readTask.Wait(100)) {
+                    Test-UpdateCancellation
+                    if ([DateTime]::UtcNow -gt $deadline) { throw 'Тайм-аут загрузки: сервер перестал передавать данные.' }
+                }
+                $read = $readTask.GetAwaiter().GetResult()
+                if ($read -le 0) { break }
                 Test-UpdateCancellation
                 $outputStream.Write($buffer, 0, $read)
                 $downloaded += $read
@@ -404,10 +465,21 @@ $workerScript = {
             ForEach-Object { [void]$candidates.Add($_.FullName) }
 
         foreach ($candidate in $candidates) {
-            $hasBinary = Test-Path -LiteralPath (Join-Path $candidate 'bin\winws.exe') -PathType Leaf
+            $hasBinary = (Test-Path -LiteralPath (Join-Path $candidate 'bin\winws2.exe') -PathType Leaf) -or
+                (Test-Path -LiteralPath (Join-Path $candidate 'bin\winws.exe') -PathType Leaf)
+            if (Test-Path -LiteralPath (Join-Path $candidate 'bin\winws2.exe')) {
+                foreach ($requiredLua in @('blobs.lua','zapret-lib.lua','zapret-antidpi.lua','wssize-compensate.lua','wssize-retry.lua')) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $candidate ('lua\' + $requiredLua)) -PathType Leaf)) { $hasBinary = $false }
+                }
+            }
             $hasVersion = Test-Path -LiteralPath (Join-Path $candidate '.service\version.txt') -PathType Leaf
             $hasService = Test-Path -LiteralPath (Join-Path $candidate 'service.bat') -PathType Leaf
-            if ($hasBinary -and ($hasVersion -or $hasService)) { return $candidate }
+            foreach ($required in @('bin\WinDivert.dll','bin\WinDivert64.sys','lists','utils')) {
+                if (-not (Test-Path -LiteralPath (Join-Path $candidate $required))) { $hasBinary = $false }
+            }
+            if ((Test-Path -LiteralPath (Join-Path $candidate 'bin\winws2.exe')) -and
+                -not (Test-Path -LiteralPath (Join-Path $candidate 'bin\cygwin1.dll'))) { $hasBinary = $false }
+            if ($hasBinary -and $hasService) { return $candidate }
         }
         throw 'Загруженный архив не похож на релиз zapret-discord-youtube.'
     }
@@ -415,8 +487,10 @@ $workerScript = {
     function Copy-DirectoryContent {
         param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Destination)
         if (-not (Test-Path -LiteralPath $Destination)) { New-Item -ItemType Directory -Path $Destination -Force | Out-Null }
-        Get-ChildItem -LiteralPath $Source -Force | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination $Destination -Recurse -Force
+        $sourceFull = [IO.Path]::GetFullPath($Source).TrimEnd('\','/')
+        Get-ChildItem -LiteralPath $Source -File -Recurse -Force | ForEach-Object {
+            $target = Join-Path $Destination ($_.FullName.Substring($sourceFull.Length).TrimStart('\','/'))
+            Write-UpdateTargetFile -Source $_.FullName -Destination $target
         }
     }
 
@@ -424,8 +498,10 @@ $workerScript = {
         param([Parameter(Mandatory=$true)][string]$ProjectRoot)
         if (-not (Test-Path -LiteralPath $PreserveDirectory)) { New-Item -ItemType Directory -Path $PreserveDirectory -Force | Out-Null }
 
+        $script:absentPreservedFlags = @('utils\game_filter.enabled','utils\youtube_ws.enabled','utils\check_updates.enabled') |
+            Where-Object { -not (Test-Path -LiteralPath (Join-Path $ProjectRoot $_)) }
         $relativeFiles = New-Object 'System.Collections.Generic.List[string]'
-        foreach ($relative in @('ZapretUI.vbs', 'utils\game_filter.enabled', 'utils\check_updates.enabled', 'bin\ACTIVE_DISCORD_UDP.bin', 'bin\ACTIVE_GAME_UDP.bin')) {
+        foreach ($relative in @('ZapretUI.vbs', 'utils\game_filter.enabled', 'utils\youtube_ws.enabled', 'utils\check_updates.enabled', 'lists\ipset-all.txt', 'lists\ipset-all.txt.backup', 'bin\ACTIVE_DISCORD_UDP.bin', 'bin\ACTIVE_GAME_UDP.bin')) {
             [void]$relativeFiles.Add($relative)
         }
 
@@ -443,17 +519,15 @@ $workerScript = {
                 $strategyDirectory = [string]$settings.StrategyDirectory
                 if ($strategyDirectory -and $strategyDirectory -ne '.' -and -not [IO.Path]::IsPathRooted($strategyDirectory)) {
                     $strategyFullPath = [IO.Path]::GetFullPath((Join-Path $ProjectRoot $strategyDirectory))
-                    if ($strategyFullPath.StartsWith([IO.Path]::GetFullPath($ProjectRoot), [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $strategyFullPath)) {
-                        $relativeStrategy = $strategyFullPath.Substring(([IO.Path]::GetFullPath($ProjectRoot)).TrimEnd('\').Length).TrimStart('\')
+                    if ($strategyFullPath.StartsWith(([IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $strategyFullPath)) {
+                        $relativeStrategy = $strategyFullPath.Substring(([IO.Path]::GetFullPath($ProjectRoot)).TrimEnd('\','/').Length).TrimStart('\','/')
                         $target = Join-Path $PreserveDirectory $relativeStrategy
                         New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
                         Copy-Item -LiteralPath $strategyFullPath -Destination $target -Recurse -Force
                         Write-UpdateLog -Message "Сохранён пользовательский каталог стратегий: $relativeStrategy"
                     }
                 }
-            } catch {
-                Write-UpdateLog -Level 'WARN' -Message "Не удалось прочитать StrategyDirectory: $($_.Exception.Message)"
-            }
+            } catch { throw "Не удалось сохранить пользовательский каталог стратегий: $($_.Exception.Message)" }
         }
 
         foreach ($relative in ($relativeFiles | Select-Object -Unique)) {
@@ -470,26 +544,37 @@ $workerScript = {
         param([Parameter(Mandatory=$true)][string]$ProjectRoot)
         if (Test-Path -LiteralPath $PreserveDirectory) {
             Copy-DirectoryContent -Source $PreserveDirectory -Destination $ProjectRoot
+            foreach ($relative in $script:absentPreservedFlags) {
+                $path = Join-Path $ProjectRoot $relative
+                Save-UpdateTargetSnapshot -Path $path
+                if (Test-Path -LiteralPath $path) {
+                    $current = Get-ZapretStrategyFingerprint $path
+                    $expected = if ($script:updateWrittenHashes.ContainsKey($path)) { $script:updateWrittenHashes[$path] } else { $script:updateFileSnapshots[$path].Fingerprint }
+                    if ($current -ne $expected) { throw "Флаг изменён извне: $path" }
+                    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                    $script:updateWrittenHashes[$path] = $null
+                }
+            }
         }
     }
 
     function Copy-PayloadWithProgress {
         param([string]$Source, [string]$Destination)
-        $sourceFull = [IO.Path]::GetFullPath($Source).TrimEnd('\')
+        $sourceFull = [IO.Path]::GetFullPath($Source).TrimEnd('\','/')
         $files = @(Get-ChildItem -LiteralPath $Source -File -Recurse -Force -ErrorAction Stop | Where-Object {
-            $relative = $_.FullName.Substring($sourceFull.Length).TrimStart('\')
-            -not ($relative -eq 'ZapretUI.vbs' -or $relative.StartsWith('ZapretUI\', [StringComparison]::OrdinalIgnoreCase))
+            $relative = $_.FullName.Substring($sourceFull.Length).TrimStart('\','/')
+            -not ($relative -eq 'ZapretUI.vbs' -or $relative -match '^(?i)ZapretUI[\\/]')
         })
 
         $count = $files.Count
         $index = 0
         foreach ($file in $files) {
             $index++
-            $relative = $file.FullName.Substring($sourceFull.Length).TrimStart('\')
+            $relative = $file.FullName.Substring($sourceFull.Length).TrimStart('\','/')
             $target = Join-Path $Destination $relative
             $parent = Split-Path -Parent $target
             if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-            Copy-Item -LiteralPath $file.FullName -Destination $target -Force
+            Write-UpdateTargetFile -Source $file.FullName -Destination $target
             if ($count -gt 0) {
                 $State.Percent = 84 + [int][Math]::Round(10 * ($index / [double]$count))
                 $State.Detail = "Копирование файлов: $index из $count"
@@ -508,15 +593,15 @@ $workerScript = {
             return
         }
 
-        $projectFullPath = [IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\')
+        $projectFullPath = [IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\','/')
         $serviceSetting = [string]$settings.ServiceScript
         if ($serviceSetting -and $serviceSetting -ne '.\service.bat' -and $serviceSetting -ne 'service.bat' -and -not [IO.Path]::IsPathRooted($serviceSetting)) {
             $sourceService = Join-Path $PayloadRoot 'service.bat'
             $targetService = [IO.Path]::GetFullPath((Join-Path $ProjectRoot $serviceSetting))
-            if ($targetService.StartsWith($projectFullPath, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $sourceService -PathType Leaf)) {
+            if ($targetService.StartsWith(($projectFullPath + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $sourceService -PathType Leaf)) {
                 $targetParent = Split-Path -Parent $targetService
                 if (-not (Test-Path -LiteralPath $targetParent)) { New-Item -ItemType Directory -Path $targetParent -Force | Out-Null }
-                Copy-Item -LiteralPath $sourceService -Destination $targetService -Force
+                Write-UpdateTargetFile -Source $sourceService -Destination $targetService
                 Write-UpdateLog -Message "Обновлён настроенный ServiceScript: $serviceSetting"
             }
         }
@@ -524,13 +609,14 @@ $workerScript = {
         $strategySetting = [string]$settings.StrategyDirectory
         if ($strategySetting -and $strategySetting -ne '.' -and -not [IO.Path]::IsPathRooted($strategySetting)) {
             $targetStrategyDirectory = [IO.Path]::GetFullPath((Join-Path $ProjectRoot $strategySetting))
-            if ($targetStrategyDirectory.StartsWith($projectFullPath, [StringComparison]::OrdinalIgnoreCase)) {
+            if ($targetStrategyDirectory.StartsWith(($projectFullPath + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
                 if (-not (Test-Path -LiteralPath $targetStrategyDirectory)) { New-Item -ItemType Directory -Path $targetStrategyDirectory -Force | Out-Null }
                 $officialStrategies = @(Get-ChildItem -LiteralPath $PayloadRoot -File -Filter '*.bat' -ErrorAction SilentlyContinue | Where-Object {
-                    $_.Name -ne 'service.bat' -and (Select-String -LiteralPath $_.FullName -Pattern 'winws\.exe' -Quiet -ErrorAction SilentlyContinue)
+                    $_.Name -ne 'service.bat' -and (Select-String -LiteralPath $_.FullName -Pattern '^\s*(?i)start\s+.*\bwinws2?\.exe' -Quiet -ErrorAction SilentlyContinue)
                 })
                 foreach ($strategy in $officialStrategies) {
-                    Copy-Item -LiteralPath $strategy.FullName -Destination (Join-Path $targetStrategyDirectory $strategy.Name) -Force
+                    $target = Join-Path $targetStrategyDirectory $strategy.Name
+                    Write-UpdateTargetFile -Source $strategy.FullName -Destination $target
                 }
                 if ($officialStrategies.Count -gt 0) {
                     Write-UpdateLog -Message ("Синхронизировано официальных стратегий в {0}: {1}" -f $strategySetting, $officialStrategies.Count)
@@ -540,36 +626,53 @@ $workerScript = {
     }
 
     function Stop-ZapretRuntime {
-        $service = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
-        if ($service) {
-            $script:serviceWasRunning = ($service.Status -eq 'Running')
-            if ($service.Status -ne 'Stopped') {
-                Stop-Service -Name 'zapret' -Force -ErrorAction Stop
-                $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(20))
-            }
+        Assert-ZapretServiceOwnership
+        $script:runtimeSnapshot = Get-ZapretRuntimeSnapshot
+        Write-Utf8Text -Path (Join-Path $WorkDirectory 'runtime-before.json') -Content ($script:runtimeSnapshot | ConvertTo-Json -Depth 5)
+        $before = $script:runtimeSnapshot
+        $script:runtimeStrategyPath = $null
+        if ($before.ServiceKeyPresent -and -not $before.ServiceInstalled) {
+            throw 'Служба zapret повреждена. Исправьте или удалите её перед обновлением.'
         }
-
-        try {
-            Get-CimInstance Win32_Process -Filter "Name='winws.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
-                $path = [string]$_.ExecutablePath
-                if ($path -and $path.StartsWith([IO.Path]::GetFullPath($Root), [StringComparison]::OrdinalIgnoreCase)) {
-                    Invoke-CimMethod -InputObject $_ -MethodName Terminate -ErrorAction SilentlyContinue | Out-Null
-                }
+        if ($before.ServiceInstalled) {
+            $strategy = Find-ZapretStrategyByProfileName -ProfileName $before.Strategy
+            if (-not $strategy) { throw 'Не найдена стратегия службы. Примените существующую стратегию перед обновлением.' }
+            $script:runtimeStrategyPath = $strategy.FullName
+        } elseif ($before.WinwsRunning) {
+            if (-not $before.ManualStrategyPath) { throw 'Не удалось определить ручную стратегию для восстановления после обновления.' }
+            $script:runtimeStrategyPath = $before.ManualStrategyPath
+        }
+        $script:runtimeTouched = $true
+        Stop-ZapretServiceForReconfigure
+        # Завершаем оба поколения движка только внутри обновляемого проекта.
+        $rootPrefix = [IO.Path]::GetFullPath($Root).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+        Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" -ErrorAction Stop | ForEach-Object {
+            $path = [string]$_.ExecutablePath
+            if ($path -and $path.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $processId = [int]$_.ProcessId
+                Stop-Process -Id $processId -Force -ErrorAction Stop
+                Wait-Process -Id $processId -Timeout 10 -ErrorAction SilentlyContinue
             }
-        } catch {
-            Write-UpdateLog -Level 'WARN' -Message "Не удалось проверить ручные процессы winws.exe: $($_.Exception.Message)"
         }
     }
 
     function Start-ZapretRuntimeIfNeeded {
-        if ($script:serviceWasRunning -and (Get-Service -Name 'zapret' -ErrorAction SilentlyContinue)) {
-            Start-Service -Name 'zapret' -ErrorAction Stop
-            (Get-Service -Name 'zapret').WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
+        param([switch]$Rollback)
+        if (-not $script:runtimeTouched) { return }
+        $before = $script:runtimeSnapshot
+        if ($Rollback) { Restore-ZapretRuntimeState $before; return }
+        if ($before.ServiceInstalled) {
+            # Повторный запуск со старым ImagePath не переносит службу на winws2.
+            Set-ZapretServiceStrategy -StrategyPath $script:runtimeStrategyPath -SkipStart:($before.ServiceStatus -eq 'Stopped') | Out-Null
+        } elseif ($before.WinwsRunning) {
+            Start-ZapretStandalone -StrategyPath $script:runtimeStrategyPath | Out-Null
         }
     }
 
     try {
-        $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+        Import-Module (Join-Path $Root 'ZapretUI\ZapretUI.Core.psm1') -Force -DisableNameChecking
+        Initialize-ZapretContext -Root $Root | Out-Null
+        $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\','/')
         if (-not (Test-Path -LiteralPath $Root -PathType Container)) { throw "Корень проекта не найден: $Root" }
         if (-not (Test-Path -LiteralPath $WorkDirectory)) { New-Item -ItemType Directory -Path $WorkDirectory -Force | Out-Null }
         if (-not (Test-Path -LiteralPath $ExtractDirectory)) { New-Item -ItemType Directory -Path $ExtractDirectory -Force | Out-Null }
@@ -579,9 +682,14 @@ $workerScript = {
 
         if ($UiPid -gt 0) {
             try { Wait-Process -Id $UiPid -Timeout 20 -ErrorAction SilentlyContinue } catch {}
+            if (Get-Process -Id $UiPid -ErrorAction SilentlyContinue) { throw 'Основной интерфейс не завершился. Обновление отменено до замены файлов.' }
         }
         Test-UpdateCancellation
 
+        $script:updateMutex = [Threading.Mutex]::new($false, ('Local\ZapretUI-' + (Get-ZapretProjectIdentity)))
+        try { $script:ownsUpdateMutex = $script:updateMutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $script:ownsUpdateMutex = $true }
+        if (-not $script:ownsUpdateMutex) { throw 'Для этого каталога уже работает ZapretUI или обновление.' }
         Set-UpdateState -Stage 'Получение информации о релизе...' -Detail 'Подключение к официальному репозиторию Flowseal.' -Percent 6 -CanCancel $true
         $release = Get-LatestRelease
         $latestVersion = ([string]$release.tag_name).Trim() -replace '^[vV]', ''
@@ -597,11 +705,12 @@ $workerScript = {
         Assert-TrustedDownloadUrl -Url $download.Url
         Set-UpdateState -Stage 'Загрузка обновления...' -Detail $download.Name -Percent 10 -CanCancel $true
         Write-UpdateLog -Message "Загрузка $($download.Name) для версии $latestVersion"
-        Download-ReleaseArchive -Url $download.Url -Destination $ArchivePath -Headers (Get-GitHubHeaders)
+        Download-ReleaseArchive -Url $download.Url -Destination $ArchivePath
 
         if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf) -or (Get-Item -LiteralPath $ArchivePath).Length -lt 1024) {
             throw 'Загруженный архив пуст или повреждён.'
         }
+        if ($download.Size -gt 0 -and (Get-Item -LiteralPath $ArchivePath).Length -ne $download.Size) { throw 'Размер архива не совпадает с размером релиза.' }
         Test-UpdateCancellation
 
         Set-UpdateState -Stage 'Проверка архива...' -Detail 'Проверка целостности загруженного релиза.' -Percent 64 -CanCancel $true
@@ -633,12 +742,9 @@ $workerScript = {
         Sync-CustomLayoutFromPayload -ProjectRoot $Root -PayloadRoot $payloadRoot
 
         Set-UpdateState -Stage 'Проверка установленной версии...' -Detail 'Контроль результата обновления.' -Percent 97 -CanCancel $false
-        $installedVersionPath = Join-Path $Root '.service\version.txt'
-        if (Test-Path -LiteralPath $installedVersionPath) {
-            $installedVersion = ((Get-Content -LiteralPath $installedVersionPath -TotalCount 1) + '').Trim() -replace '^[vV]', ''
-            if ($installedVersion -and $installedVersion -ne $latestVersion) {
-                throw "После обновления обнаружена версия $installedVersion вместо $latestVersion."
-            }
+        $installedVersion = (Get-ZapretLocalVersion).Trim() -replace '^[vV]', ''
+        if ($installedVersion -ne $latestVersion) {
+            throw "После обновления обнаружена версия $installedVersion вместо $latestVersion."
         }
 
         Set-UpdateState -Stage 'Запуск службы...' -Detail 'Возврат zapret в прежнее рабочее состояние.' -Percent 99 -CanCancel $false
@@ -662,14 +768,18 @@ $workerScript = {
         $reason = $_.Exception.Message
         Write-UpdateLog -Level 'ERROR' -Message "Ошибка обновления: $reason"
         try {
-            Restore-PreservedFiles -ProjectRoot $Root
+            if ($script:runtimeTouched) {
+                Stop-ZapretServiceForReconfigure
+                Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" -ErrorAction Stop | Where-Object {
+                    $_.ExecutablePath -and $_.ExecutablePath.StartsWith(($Root.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)
+                } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop }
+            }
+            Restore-UpdateTargetSnapshots
+            Start-ZapretRuntimeIfNeeded -Rollback
         } catch {
-            Write-UpdateLog -Level 'WARN' -Message "Не удалось вернуть сохранённые пользовательские файлы: $($_.Exception.Message)"
-        }
-        try {
-            Start-ZapretRuntimeIfNeeded
-        } catch {
-            Write-UpdateLog -Level 'WARN' -Message "Не удалось вернуть службу в рабочее состояние: $($_.Exception.Message)"
+            $script:rollbackFailed = $true
+            $reason += " Откат не завершён: $($_.Exception.Message). Резервные копии: $WorkDirectory"
+            Write-UpdateLog -Level 'ERROR' -Message $reason
         }
         $State.Stage = 'Ошибка обновления'
         $State.Detail = $reason
@@ -677,8 +787,10 @@ $workerScript = {
         $State.Error = $reason
         $State.Completed = $true
     } finally {
+        if ($script:ownsUpdateMutex) { $script:updateMutex.ReleaseMutex() }
+        if ($script:updateMutex) { $script:updateMutex.Dispose() }
         try {
-            if (Test-Path -LiteralPath $WorkDirectory) {
+            if (-not $script:rollbackFailed -and (Test-Path -LiteralPath $WorkDirectory)) {
                 Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
             }
         } catch {}
@@ -721,9 +833,9 @@ $btnCancel.Add_Click({
 $btnOpenLog.Add_Click({
     try {
         if (Test-Path -LiteralPath $logPath -PathType Leaf) {
-            Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $logPath + '"') | Out-Null
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ('/select,"' + $logPath + '"') | Out-Null
         } elseif (Test-Path -LiteralPath $logDirectory -PathType Container) {
-            Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $logDirectory + '"') | Out-Null
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ('"' + $logDirectory + '"') | Out-Null
         }
     } catch {}
 })

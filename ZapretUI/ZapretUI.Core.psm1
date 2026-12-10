@@ -1,6 +1,7 @@
 ﻿Set-StrictMode -Version 2.0
 
 $script:ZapretRoot = $null
+$script:WriteJournal = $null
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
 $script:HostsBeginMarker = '# BEGIN zapret-discord-youtube managed hosts'
 $script:HostsEndMarker = '# END zapret-discord-youtube managed hosts'
@@ -8,8 +9,8 @@ $script:HostsEndMarker = '# END zapret-discord-youtube managed hosts'
 # Maintainer-facing settings. Keep operational paths in one place instead of
 # scattering them through the UI and diagnostics code.
 $script:ZapretSettings = [ordered]@{
-    ServiceScript = 'bin\service.bat'
-    StrategyDirectory = '.\strategy'
+    ServiceScript = '.\service.bat'
+    StrategyDirectory = '.'
     StrategyPattern = '*.bat'
     StrategySearchRecurse = $false
     ComparisonFinalists = 5
@@ -74,7 +75,7 @@ function Get-ZapretUiInternalDataDirectory {
 }
 
 function Get-ZapretManualSessionPath {
-    return Join-Path (Get-ZapretUiInternalDataDirectory) 'manual-session.json'
+    return Join-Path (Get-ZapretUiInternalDataDirectory) ('manual-session-' + (Get-ZapretProjectIdentity) + '.json')
 }
 
 function Remove-ZapretManualSession {
@@ -98,7 +99,7 @@ function Set-ZapretManualSession {
         RecordedAtUtc = [DateTime]::UtcNow.ToString('o')
     }
 
-    $session | ConvertTo-Json | Set-Content -LiteralPath (Get-ZapretManualSessionPath) -Encoding UTF8
+    Write-Utf8Text -Path (Get-ZapretManualSessionPath) -Content ($session | ConvertTo-Json)
 }
 
 function Get-ZapretManualSession {
@@ -114,7 +115,7 @@ function Get-ZapretManualSession {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
 
     try {
-        $session = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $session = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         $recordedProcessId = [int]$session.ProcessId
         $process = @($processList | Where-Object { [int]$_.Id -eq $recordedProcessId } | Select-Object -First 1)
         if ($process.Count -eq 0) {
@@ -147,7 +148,24 @@ function Get-ZapretManualSession {
 function ConvertTo-ZapretComparableArguments {
     param([AllowEmptyString()][string]$Text)
     if ($null -eq $Text) { return '' }
-    return ([regex]::Replace($Text, '\s+', ' ')).Trim()
+    # Штатный BAT передаёт WS Lua как ..\lua\..., UI использует абсолютные
+    # пути. Оба варианта выполняются из bin и обозначают те же файлы.
+    foreach ($directory in @('lua','lists')) {
+        $prefix = (Get-ZapretPath $directory) + '\'
+        $Text = [regex]::Replace($Text, ('(?i)(?<=")\.\.[\\/]' + $directory + '[\\/]'), [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $prefix })
+    }
+    $builder = [Text.StringBuilder]::new()
+    $quoted = $false
+    $pendingSpace = $false
+    $backslashes = 0
+    foreach ($character in $Text.ToCharArray()) {
+        if (-not $quoted -and [char]::IsWhiteSpace($character)) { $pendingSpace = $builder.Length -gt 0; $backslashes = 0; continue }
+        if ($pendingSpace) { [void]$builder.Append(' '); $pendingSpace = $false }
+        if ($character -eq '"' -and ($backslashes % 2) -eq 0) { $quoted = -not $quoted }
+        [void]$builder.Append($character)
+        $backslashes = if ($character -eq '\') { $backslashes + 1 } else { 0 }
+    }
+    return $builder.ToString()
 }
 
 function Get-ZapretProcessCommandLine {
@@ -173,7 +191,7 @@ function Find-ZapretManualStrategyByProcess {
         $commandLine = Get-ZapretProcessCommandLine -ProcessId ([int]$process.Id)
         if ([string]::IsNullOrWhiteSpace($commandLine)) { continue }
 
-        $match = [regex]::Match($commandLine, '(?is)\bwinws(?:\.exe)?"?\s+(?<args>.*)$')
+        $match = [regex]::Match($commandLine, '(?is)\bwinws2?(?:\.exe)?"?\s+(?<args>.*)$')
         if (-not $match.Success) { continue }
         $actualArguments = ConvertTo-ZapretComparableArguments -Text $match.Groups['args'].Value
 
@@ -228,7 +246,8 @@ function Move-LegacyZapretUiStorage {
         try {
             Get-ChildItem -LiteralPath $mapping.Source -Force -ErrorAction Stop | ForEach-Object {
                 $target = Join-Path $mapping.Destination $_.Name
-                Move-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $target) { $target += '.legacy-' + [guid]::NewGuid().ToString('N') }
+                Move-Item -LiteralPath $_.FullName -Destination $target -ErrorAction Stop
             }
             Remove-Item -LiteralPath $mapping.Source -Recurse -Force -ErrorAction Stop
             Write-ZapretUiLog -Category 'Storage' -Message "Перенесено устаревшее хранилище $($mapping.Source) в $($mapping.Destination)" | Out-Null
@@ -292,7 +311,7 @@ function Write-ZapretUiLog {
 
 function Open-ZapretUiLogDirectory {
     $directory = Invoke-ZapretLogMaintenance
-    Start-Process explorer.exe -ArgumentList ('"' + $directory + '"') | Out-Null
+    Start-Process (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ('"' + $directory + '"') | Out-Null
 }
 
 function Get-ZapretStrategyDirectory {
@@ -377,12 +396,18 @@ function Get-ZapretPath {
 }
 
 function Test-ZapretLayout {
-    $required = @('bin\winws.exe', 'lists', 'utils')
+    $required = @('lists', 'utils', 'bin\WinDivert.dll', 'bin\WinDivert64.sys')
+    if (Test-Path -LiteralPath (Get-ZapretPath 'bin\winws2.exe')) {
+        $required += @('bin\cygwin1.dll', 'lua\blobs.lua', 'lua\zapret-lib.lua', 'lua\zapret-antidpi.lua',
+            'lua\wssize-compensate.lua', 'lua\wssize-retry.lua')
+    } elseif (-not (Test-Path -LiteralPath (Get-ZapretPath 'bin\winws.exe'))) {
+        $required += 'bin\winws2.exe (или bin\winws.exe для старого релиза)'
+    }
     $missing = @()
     foreach ($item in $required) {
         if (-not (Test-Path -LiteralPath (Get-ZapretPath $item))) { $missing += $item }
     }
-    try { [void](Resolve-ZapretServiceScriptPath) } catch { $missing += 'bin\service.bat (путь ServiceScript)' }
+    try { [void](Resolve-ZapretServiceScriptPath) } catch { $missing += 'service.bat (путь ServiceScript)' }
     return $missing
 }
 
@@ -401,7 +426,60 @@ function Write-Utf8Text {
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    [System.IO.File]::WriteAllText($Path, $Content, $script:Utf8NoBom)
+    Write-ZapretFileBytes -Path $Path -Bytes ($script:Utf8NoBom.GetBytes([string]$Content))
+}
+
+function Get-ZapretBytesFingerprint {
+    param([Parameter(Mandatory=$true)][AllowEmptyCollection()][byte[]]$Bytes)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+
+function Write-ZapretFileBytes {
+    param(
+        [Parameter(Mandatory=$true)][string]$Path,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][byte[]]$Bytes,
+        [string]$ExpectedFingerprint,
+        [switch]$CreateOnly
+    )
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $directory = Split-Path -Parent $fullPath
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null }
+    $temporary = Join-Path $directory ('.zapretui-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllBytes($temporary, $Bytes)
+        if ($ExpectedFingerprint) {
+            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf) -or
+                (Get-ZapretStrategyFingerprint $fullPath) -ne $ExpectedFingerprint) {
+                throw "Файл изменён другим процессом. Перечитайте его перед сохранением: $fullPath"
+            }
+        }
+        if (Test-Path -LiteralPath $fullPath) {
+            if ($CreateOnly) { throw "Файл уже существует: $fullPath" }
+            if ((Get-Item -LiteralPath $fullPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Запись через ссылку запрещена: $fullPath"
+            }
+            [IO.File]::Replace($temporary, $fullPath, [NullString]::Value)
+        } else { [IO.File]::Move($temporary, $fullPath) }
+        if ($null -ne $script:WriteJournal) { $script:WriteJournal[$fullPath] = Get-ZapretBytesFingerprint $Bytes }
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Read-ZapretTextSnapshot {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $stream = [IO.MemoryStream]::new($bytes, $false)
+    $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [PSCustomObject]@{
+            Content = $reader.ReadToEnd()
+            Fingerprint = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '')
+        }
+    } finally { $reader.Dispose(); $stream.Dispose(); $sha.Dispose() }
 }
 
 function Get-ZapretStrategyFingerprint {
@@ -418,16 +496,15 @@ function Test-ZapretStrategyFile {
             return [PSCustomObject]@{ Valid=$false; Reason='Файл не найден.' }
         }
 
-        # ASCII-маркеры одинаково читаются в UTF-8, ANSI и OEM. Поэтому имя,
-        # язык комментариев и кодировка BAT не влияют на распознавание.
-        $bytes = [System.IO.File]::ReadAllBytes($Path)
-        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-        $hasWinws = $text -match '(?i)\bwinws(?:\.exe)?\b'
+        # Имя файла и упоминания движка в комментариях не определяют стратегию:
+        # требуется завершённый командный блок запуска.
+        $hasWinws = $false
+        try { [void](Get-StrategyCommandBlock -Path $Path); $hasWinws = $true } catch {}
 
         if (-not $hasWinws) {
             return [PSCustomObject]@{
                 Valid = $false
-                Reason = 'Не найдена команда запуска winws.exe.'
+                Reason = 'Не найдена команда запуска winws2.exe / winws.exe.'
             }
         }
 
@@ -498,23 +575,60 @@ function Get-ZapretStrategies {
     return $strategies.ToArray()
 }
 
-function Get-GameFilterMode {
-    $path = Get-ZapretPath 'utils\game_filter.enabled'
-    if (-not (Test-Path -LiteralPath $path)) { return 'disabled' }
-    $value = ((Get-Content -LiteralPath $path -ErrorAction SilentlyContinue | Select-Object -First 1) + '').Trim().ToLowerInvariant()
-    switch ($value) {
-        'all' { return 'all' }
-        'tcp' { return 'tcp' }
-        'udp' { return 'udp' }
-        default { return 'udp' }
+function ConvertTo-GameFilterRange {
+    param([AllowEmptyString()][string]$Range)
+    $value = $Range.Replace(' ', '')
+    if ($value -notmatch '^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?(,[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?)*$') {
+        throw 'Укажите порты 1–65535 через запятую или диапазоны, например 1024-65535.'
     }
+    foreach ($item in $value.Split(',')) {
+        $ends = $item.Split('-')
+        if ([int]$ends[0] -gt 65535 -or [int]$ends[-1] -gt 65535 -or [int]$ends[0] -gt [int]$ends[-1]) {
+            throw "Некорректный диапазон портов: $item"
+        }
+    }
+    return $value
+}
+
+function Get-GameFilterSettings {
+    $path = Get-ZapretPath 'utils\game_filter.enabled'
+    $result = [ordered]@{ Mode='disabled'; TCP='1024-65535'; UDP='1024-65535' }
+    if (Test-Path -LiteralPath $path) {
+        foreach ($line in [IO.File]::ReadAllLines($path)) {
+            $parts = $line.Trim().ToLowerInvariant().Split(@('='), 2)
+            if ($parts.Length -eq 1) {
+                if ($parts[0] -in @('all','tcp','udp')) { $result.Mode = $parts[0] }
+            } elseif ($parts[0] -eq 'mode') {
+                $result.Mode = $parts[1]
+            } elseif ($parts[0] -in @('tcp','udp')) {
+                try { $result[$parts[0].ToUpperInvariant()] = ConvertTo-GameFilterRange $parts[1] } catch {}
+            }
+        }
+    }
+    if ($result.Mode -notin @('disabled','all','tcp','udp')) { $result.Mode = 'disabled' }
+    return [PSCustomObject]$result
+}
+
+function Get-GameFilterMode {
+    return (Get-GameFilterSettings).Mode
 }
 
 function Set-GameFilterMode {
-    param([ValidateSet('disabled','all','tcp','udp')][string]$Mode)
+    param(
+        [ValidateSet('disabled','all','tcp','udp')][string]$Mode,
+        [string]$TCPRange,
+        [string]$UDPRange
+    )
     $path = Get-ZapretPath 'utils\game_filter.enabled'
-    if ($Mode -eq 'disabled') {
-        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    $settings = Get-GameFilterSettings
+    if (-not $PSBoundParameters.ContainsKey('TCPRange')) { $TCPRange = $settings.TCP }
+    if (-not $PSBoundParameters.ContainsKey('UDPRange')) { $UDPRange = $settings.UDP }
+    $TCPRange = ConvertTo-GameFilterRange $TCPRange
+    $UDPRange = ConvertTo-GameFilterRange $UDPRange
+    if (Test-Path -LiteralPath (Get-ZapretPath 'bin\winws2.exe')) {
+        Write-Utf8Text -Path $path -Content "mode=$Mode`r`ntcp=$TCPRange`r`nudp=$UDPRange`r`n"
+    } elseif ($Mode -eq 'disabled') {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
     } else {
         Write-Utf8Text -Path $path -Content $Mode
     }
@@ -531,51 +645,103 @@ function Get-GameFilterDisplayName {
 }
 
 function Get-GameFilterVariables {
-    $mode = Get-GameFilterMode
+    $settings = Get-GameFilterSettings
+    $mode = $settings.Mode
     $result = [ordered]@{ GameFilter = '12'; GameFilterTCP = '12'; GameFilterUDP = '12' }
     switch ($mode) {
         'all' {
-            $result.GameFilter = '1024-65535'
-            $result.GameFilterTCP = '1024-65535'
-            $result.GameFilterUDP = '1024-65535'
+            $result.GameFilter = $settings.TCP
+            $result.GameFilterTCP = $settings.TCP
+            $result.GameFilterUDP = $settings.UDP
         }
         'tcp' {
-            $result.GameFilter = '1024-65535'
-            $result.GameFilterTCP = '1024-65535'
+            $result.GameFilter = $settings.TCP
+            $result.GameFilterTCP = $settings.TCP
         }
         'udp' {
-            $result.GameFilter = '1024-65535'
-            $result.GameFilterUDP = '1024-65535'
+            $result.GameFilter = $settings.UDP
+            $result.GameFilterUDP = $settings.UDP
         }
     }
     return $result
 }
 
+function Get-YoutubeWSMode {
+    $path = Get-ZapretPath 'utils\youtube_ws.enabled'
+    if (-not (Test-Path -LiteralPath $path)) { return 'ws-disorder' }
+    $mode = 'disabled'
+    foreach ($line in [IO.File]::ReadAllLines($path)) {
+        if ($line -match '^(?i)mode=([a-z][a-z0-9-]*)$') { $mode = $Matches[1].ToLowerInvariant() }
+    }
+    if ($mode -notin @('disabled','ws-fake','ws-disorder','ws-disorder2')) { return 'disabled' }
+    return $mode
+}
+
+function Set-YoutubeWSMode {
+    param([ValidateSet('disabled','ws-fake','ws-disorder','ws-disorder2')][string]$Mode)
+    Write-Utf8Text -Path (Get-ZapretPath 'utils\youtube_ws.enabled') -Content "mode=$Mode`r`n"
+}
+
+function Get-YoutubeWSVariables {
+    $mode = Get-YoutubeWSMode
+    if ($mode -eq 'disabled') { return @{ YoutubeWSOptions=''; YoutubeWSProfile='' } }
+    $lua = (Get-ZapretPath 'lua').TrimEnd('\') + '\'
+    $options = '--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"' + $lua + 'wssize-compensate.lua" --lua-init=@"' + $lua + 'wssize-retry.lua"'
+    $actions = switch ($mode) {
+        'ws-fake' { '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero' }
+        'ws-disorder' { '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' }
+        'ws-disorder2' { '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero' }
+    }
+    if ($mode -eq 'ws-fake') { $options += ' --blob=gz:0x00000000' }
+    $profile = '--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello ' + $actions + ' --new'
+    return @{ YoutubeWSOptions=$options; YoutubeWSProfile=$profile }
+}
+
+function Get-ZapretIpsetRecords {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $records = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in [IO.File]::ReadAllLines($Path)) {
+        $value = ($line -split '#', 2)[0].Trim()
+        if (-not $value) { continue }
+        $parts = $value.Split('/')
+        $address = $null
+        if ($parts.Count -gt 2 -or -not [Net.IPAddress]::TryParse($parts[0], [ref]$address)) { throw "Некорректная запись IPSet: $value" }
+        $ipv4 = $address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork
+        if ($ipv4 -and $parts[0] -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { throw "Некорректный IPv4: $value" }
+        if ($parts.Count -eq 2) {
+            $maximum = if ($ipv4) { 32 } else { 128 }
+            if ($parts[1] -notmatch '^\d{1,3}$' -or [int]$parts[1] -gt $maximum) { throw "Некорректный префикс IPSet: $value" }
+        }
+        [void]$records.Add($value)
+    }
+    return $records.ToArray()
+}
+
 function Get-IpsetMode {
     $path = Get-ZapretPath 'lists\ipset-all.txt'
     if (-not (Test-Path -LiteralPath $path)) { return 'none' }
-    $lines = @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)
-    if ($lines.Count -eq 0 -or (($lines -join '').Trim().Length -eq 0)) { return 'any' }
-    if ($lines | Select-String -SimpleMatch '203.0.113.113/32' -Quiet) { return 'none' }
+    try { $records = @(Get-ZapretIpsetRecords $path) } catch { return 'invalid' }
+    if ($records.Count -eq 0) { return 'any' }
+    if (@($records | Where-Object { $_ -ne '203.0.113.113/32' }).Count -eq 0) { return 'none' }
     return 'loaded'
 }
 
 function Test-IpsetLoadedContent {
     param([Parameter(Mandatory=$true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $lines = @([System.IO.File]::ReadAllLines($Path) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne '203.0.113.113/32' })
-    return ($lines.Count -gt 0)
+    try { return (@(Get-ZapretIpsetRecords $Path | Where-Object { $_ -ne '203.0.113.113/32' }).Count -gt 0) }
+    catch { return $false }
 }
 
 function Restore-IpsetLoadedContent {
     param([Parameter(Mandatory=$true)][string]$Destination)
 
     $backup = "$Destination.backup"
-    $snapshot = Join-Path (Get-ZapretUiInternalDataDirectory) 'ipset-upstream.snapshot.txt'
+    $snapshot = Join-Path (Get-ZapretUiInternalDataDirectory) ('ipset-upstream-' + (Get-ZapretProjectIdentity) + '.snapshot.txt')
 
     foreach ($candidate in @($backup, $snapshot)) {
         if (Test-IpsetLoadedContent -Path $candidate) {
-            Copy-Item -LiteralPath $candidate -Destination $Destination -Force
+            Write-ZapretFileBytes -Path $Destination -Bytes ([IO.File]::ReadAllBytes($candidate))
             return $candidate
         }
     }
@@ -587,9 +753,9 @@ function Restore-IpsetLoadedContent {
         if (-not (Test-IpsetLoadedContent -Path $temp)) {
             throw 'Скачанный IPSet не содержит пригодных записей.'
         }
-        Copy-Item -LiteralPath $temp -Destination $Destination -Force
+        Write-ZapretFileBytes -Path $Destination -Bytes ([IO.File]::ReadAllBytes($temp))
         Write-Utf8Text -Path $snapshot -Content ([System.IO.File]::ReadAllText($temp))
-        Copy-Item -LiteralPath $Destination -Destination $backup -Force
+        Write-ZapretFileBytes -Path $backup -Bytes ([IO.File]::ReadAllBytes($Destination))
         return $url
     } finally {
         Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
@@ -604,7 +770,7 @@ function Set-IpsetMode {
     $current = Get-IpsetMode
 
     if ($current -eq 'loaded' -and (Test-IpsetLoadedContent -Path $list)) {
-        Copy-Item -LiteralPath $list -Destination $backup -Force
+        Write-ZapretFileBytes -Path $backup -Bytes ([IO.File]::ReadAllBytes($list))
     }
 
     switch ($Mode) {
@@ -631,7 +797,8 @@ function Set-UpdateCheckEnabled {
     param([bool]$Enabled)
     $path = Get-ZapretPath 'utils\check_updates.enabled'
     if ($Enabled) { Write-Utf8Text -Path $path -Content 'ENABLED' }
-    else { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+    if ((Get-UpdateCheckEnabled) -ne $Enabled) { throw 'Не удалось сохранить режим проверки обновлений.' }
 }
 
 function Get-StrategyCommandBlock {
@@ -639,20 +806,41 @@ function Get-StrategyCommandBlock {
 
     $lines = [System.IO.File]::ReadAllLines($Path)
     $start = -1
+    $engineMatch = $null
+    $launchPattern = '(?ix)^\s*@?(?:start\s+(?:"[^"]*"\s+)?(?:/(?:min|max|b|wait|normal|low|high|realtime|abovenormal|belownormal)\s+)*)?(?:"[^"]*?(?<engine>winws2?\.exe)"|[^"\s]*?(?<engine>winws2?\.exe))(?=\s|$)'
     for ($i = 0; $i -lt $lines.Length; $i++) {
-        if ($lines[$i] -match '(?i)winws\.exe') { $start = $i; break }
+        $match = [regex]::Match($lines[$i], $launchPattern)
+        if ($match.Success) { $start = $i; $engineMatch = $match.Groups['engine']; break }
     }
-    if ($start -lt 0) { throw "В стратегии не найдена команда winws.exe: $Path" }
+    if ($start -lt 0) { throw "В стратегии не найдена команда winws2.exe / winws.exe: $Path" }
 
     $end = $start
-    while ($end -lt ($lines.Length - 1) -and $lines[$end] -match '\^\s*$') { $end++ }
+    $continued = $lines[$end] -match '\^\s*$'
+    while ($end -lt ($lines.Length - 1) -and $continued) {
+        $end++
+        # FOR /F в upstream пропускает пустые строки между Lua-профилями.
+        if (-not [string]::IsNullOrWhiteSpace($lines[$end])) { $continued = $lines[$end] -match '\^\s*$' }
+    }
+    if ($continued) { throw "Командный блок не завершён: $Path" }
 
     return [PSCustomObject]@{
         Lines = $lines
         Start = $start
         End = $end
         Block = @($lines[$start..$end])
+        EngineName = $engineMatch.Value.ToLowerInvariant()
+        EngineIndex = $engineMatch.Index
     }
+}
+
+function Get-ZapretEnginePath {
+    param([string]$StrategyPath)
+    $name = if ($StrategyPath) { (Get-StrategyCommandBlock -Path $StrategyPath).EngineName }
+        elseif (Test-Path -LiteralPath (Get-ZapretPath 'bin\winws2.exe')) { 'winws2.exe' }
+        else { 'winws.exe' }
+    $path = Get-ZapretPath (Join-Path 'bin' $name)
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Не найден движок стратегии: $path" }
+    return $path
 }
 
 function Get-StrategyArgumentText {
@@ -666,9 +854,7 @@ function Get-StrategyArgumentText {
     for ($i = 0; $i -lt $info.Block.Count; $i++) {
         $line = $info.Block[$i]
         if ($i -eq 0) {
-            $index = $line.ToLowerInvariant().IndexOf('winws.exe')
-            if ($index -lt 0) { throw 'Некорректная строка запуска winws.exe.' }
-            $line = $line.Substring($index + 'winws.exe'.Length).Trim()
+            $line = $line.Substring($info.EngineIndex + $info.EngineName.Length).Trim()
             if ($line.StartsWith('"')) { $line = $line.Substring(1).Trim() }
         }
         $line = [regex]::Replace($line, '\s*\^\s*$', '').Trim()
@@ -684,28 +870,36 @@ function Get-StrategyArgumentText {
     $root = Get-ZapretRoot
     $bin = (Join-Path $root 'bin') + '\'
     $lists = (Join-Path $root 'lists') + '\'
+    $lua = (Join-Path $root 'lua') + '\'
     $vars = Get-GameFilterVariables
 
-    $argsText = $argsText.Replace('%BIN%', $bin)
-    $argsText = $argsText.Replace('%LISTS%', $lists)
-    $argsText = $argsText.Replace('%~dp0', $root + '\')
-    $argsText = $argsText.Replace('%GameFilterTCP%', $vars.GameFilterTCP)
-    $argsText = $argsText.Replace('%GameFilterUDP%', $vars.GameFilterUDP)
-    $argsText = $argsText.Replace('%GameFilter%', $vars.GameFilter)
+    $replacements = @{
+        '%BIN%'=$bin; '%LISTS%'=$lists; '%LUA%'=$lua; '%~dp0'=($root + '\')
+        '%GameFilterTCP%'=$vars.GameFilterTCP; '%GameFilterUDP%'=$vars.GameFilterUDP; '%GameFilter%'=$vars.GameFilter
+    }
+    $ws = Get-YoutubeWSVariables
+    $replacements['%YoutubeWSOptions%'] = $ws.YoutubeWSOptions
+    $replacements['%YoutubeWSProfile%'] = $ws.YoutubeWSProfile
+    foreach ($key in $replacements.Keys) {
+        $replacement = [string]$replacements[$key]
+        $argsText = [regex]::Replace($argsText, [regex]::Escape($key), [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $replacement }, 'IgnoreCase')
+    }
+    if ($argsText -match '%[A-Za-z_][A-Za-z0-9_]*%') { throw "Неизвестная BAT-переменная: $($Matches[0])" }
 
     # В BAT символ ! экранируется как ^!, потому что service.bat использует
     # delayed expansion. При прямом запуске через ProcessStartInfo/cлужбу cmd.exe
     # не участвует, поэтому caret должен быть удалён. Это критично для
     # general (FAKE TLS AUTO)* с аргументом --dpi-desync-fake-tls=^!.
     $argsText = $argsText.Replace('^!', '!')
-    return $argsText
+    # CreateProcess получает одну строку; переносы редактора не передаются движку.
+    return (($argsText -replace '[\r\n]+', ' ').Trim())
 }
 
 function Backup-ZapretFile {
     param([Parameter(Mandatory=$true)][string]$Path)
     $backupDir = Get-ZapretUiBackupDirectory
     if (-not (Test-Path -LiteralPath $backupDir)) { New-Item -ItemType Directory -Path $backupDir -Force | Out-Null }
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
     $name = [System.IO.Path]::GetFileName($Path)
     $destination = Join-Path $backupDir "$name.$stamp.bak"
     Copy-Item -LiteralPath $Path -Destination $destination -Force
@@ -720,9 +914,9 @@ function Get-StrategyFileLinesWithArguments {
 
     $info = Get-StrategyCommandBlock -Path $Path
     $firstLine = $info.Lines[$info.Start]
-    $index = $firstLine.ToLowerInvariant().IndexOf('winws.exe')
-    $prefix = $firstLine.Substring(0, $index + 'winws.exe'.Length)
-    $after = $firstLine.Substring($index + 'winws.exe'.Length)
+    $index = $info.EngineIndex
+    $prefix = $firstLine.Substring(0, $index + $info.EngineName.Length)
+    $after = $firstLine.Substring($index + $info.EngineName.Length)
     if ($after.TrimStart().StartsWith('"')) { $prefix += '"' }
     $prefix = $prefix.TrimEnd() + ' '
 
@@ -755,9 +949,9 @@ function Get-StrategyFileLinesWithArguments {
     # Если в редактор случайно вставили полную команду запуска, не дублируем
     # префикс start/winws.exe при записи.
     $firstArgumentLine = [string]$logicalLines[0]
-    $winwsIndex = $firstArgumentLine.ToLowerInvariant().IndexOf('winws.exe')
-    if ($winwsIndex -ge 0) {
-        $firstArgumentLine = $firstArgumentLine.Substring($winwsIndex + 'winws.exe'.Length).Trim()
+    $engine = [regex]::Match($firstArgumentLine, '(?i)\bwinws2?\.exe\b')
+    if ($engine.Success) {
+        $firstArgumentLine = $firstArgumentLine.Substring($engine.Index + $engine.Length).Trim()
         if ($firstArgumentLine.StartsWith('"')) { $firstArgumentLine = $firstArgumentLine.Substring(1).Trim() }
         $logicalLines[0] = $firstArgumentLine
     }
@@ -812,27 +1006,50 @@ function New-ZapretStrategyFromTemplate {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
     $lines = @(Get-StrategyFileLinesWithArguments -Path $TemplatePath -Arguments $Arguments)
-    [System.IO.File]::WriteAllLines($DestinationPath, $lines, $script:Utf8NoBom)
+    Write-ZapretFileBytes -Path $DestinationPath -Bytes ($script:Utf8NoBom.GetBytes(($lines -join [Environment]::NewLine) + [Environment]::NewLine)) -CreateOnly
     return Get-Item -LiteralPath $DestinationPath
 }
 
 function Set-StrategyArgumentText {
     param(
         [Parameter(Mandatory=$true)][string]$Path,
-        [Parameter(Mandatory=$true)][AllowEmptyString()][string]$Arguments
+        [Parameter(Mandatory=$true)][AllowEmptyString()][string]$Arguments,
+        [string]$ExpectedFingerprint
     )
 
     $output = @(Get-StrategyFileLinesWithArguments -Path $Path -Arguments $Arguments)
     $backup = Backup-ZapretFile -Path $Path
-    [System.IO.File]::WriteAllLines($Path, $output, $script:Utf8NoBom)
+    Write-ZapretFileBytes -Path $Path -Bytes ($script:Utf8NoBom.GetBytes(($output -join [Environment]::NewLine) + [Environment]::NewLine)) -ExpectedFingerprint $ExpectedFingerprint
     return $backup
+}
+
+function Get-ZapretProjectIdentity {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((Get-ZapretRoot).ToUpperInvariant())))).Replace('-', '').Substring(0,24) }
+    finally { $sha.Dispose() }
+}
+
+function Get-ZapretRuntimeProcesses {
+    $bin = [IO.Path]::GetFullPath((Get-ZapretPath 'bin')).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+    foreach ($process in @(Get-Process -Name 'winws','winws2' -ErrorAction SilentlyContinue)) {
+        $path = $null
+        try { $path = $process.Path } catch {}
+        if ($path -and [IO.Path]::GetFullPath($path).StartsWith($bin, [StringComparison]::OrdinalIgnoreCase)) { $process }
+    }
+}
+
+function Assert-ZapretServiceOwnership {
+    $state = Get-ZapretServiceState
+    if ($state.PSObject.Properties['ServiceOwned'] -and $state.ServiceKeyPresent -and -not $state.ServiceOwned) {
+        throw 'Служба zapret принадлежит другому каталогу. Операция отменена, чтобы не изменить другую установку.'
+    }
 }
 
 function Get-ZapretServiceState {
     $serviceKeyPath = 'HKLM:\System\CurrentControlSet\Services\zapret'
     $service = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
     $winDivert = Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue
-    $process = @(Get-Process -Name 'winws' -ErrorAction SilentlyContinue)
+    $process = @(Get-ZapretRuntimeProcesses)
     $serviceKey = $null
     try { $serviceKey = Get-ItemProperty -LiteralPath $serviceKeyPath -ErrorAction Stop } catch {}
 
@@ -846,6 +1063,10 @@ function Get-ZapretServiceState {
         $serviceConfigured = [bool]($imagePath -and $serviceKey.PSObject.Properties['Type'] -and $serviceKey.PSObject.Properties['Start'])
     }
 
+    $executable = [regex]::Match([string]$imagePath, '^\s*(?:"(?<exe>[^"]+)"|(?<exe>\S+))').Groups['exe'].Value
+    $ownBinPrefix = (Get-ZapretPath 'bin').TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+    $serviceOwned = -not $imagePath
+    if ($executable) { try { $serviceOwned = [IO.Path]::GetFullPath($executable).StartsWith($ownBinPrefix, [StringComparison]::OrdinalIgnoreCase) } catch {} }
     $installed = [bool]($service -and $serviceConfigured)
     $status = if ($installed) {
         $service.Status.ToString()
@@ -873,11 +1094,14 @@ function Get-ZapretServiceState {
         ManualStrategy = if ($manualStrategy) { [string]$manualStrategy.Name } else { $null }
         ManualStrategyPath = if ($manualStrategy) { [string]$manualStrategy.Path } else { $null }
         ImagePath = $imagePath
+        ServiceStart = if ($serviceKey -and $serviceKey.PSObject.Properties['Start']) { [int]$serviceKey.Start } else { 2 }
+        ServiceDelayedAutoStart = if ($serviceKey -and $serviceKey.PSObject.Properties['DelayedAutoStart']) { [bool]$serviceKey.DelayedAutoStart } else { $false }
+        ServiceOwned = $serviceOwned
     }
 }
 
 function Enable-TcpTimestamps {
-    $null = Start-Process -FilePath 'netsh.exe' -ArgumentList @('interface','tcp','set','global','timestamps=enabled') -WindowStyle Hidden -Wait -PassThru
+    $null = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\netsh.exe') -ArgumentList @('interface','tcp','set','global','timestamps=enabled') -WindowStyle Hidden -Wait -PassThru
 }
 
 function Invoke-ScCommand {
@@ -913,12 +1137,26 @@ function Invoke-ScCommand {
 }
 
 function Remove-ZapretServices {
-    foreach ($name in @('zapret','WinDivert','WinDivert14')) {
+    Assert-ZapretServiceOwnership
+    $names = @('zapret')
+    $ownIds = @(Get-ZapretRuntimeProcesses | ForEach-Object { $_.Id })
+    $other = @(Get-Process -Name 'winws','winws2' -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $ownIds })
+    if ($other.Count -eq 0) {
+        $binPrefix = (Get-ZapretPath 'bin').TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+        foreach ($driver in @('WinDivert','WinDivert14')) {
+            try {
+                $driverPath = [string](Get-ItemProperty -LiteralPath ('HKLM:\System\CurrentControlSet\Services\' + $driver) -ErrorAction Stop).ImagePath
+                $driverPath = $driverPath.Trim('"') -replace '^\\\?\?\\', ''
+                if ($driverPath.StartsWith($binPrefix, [StringComparison]::OrdinalIgnoreCase)) { $names += $driver }
+            } catch {}
+        }
+    }
+    foreach ($name in $names) {
         Invoke-ScCommand -Arguments ('stop "' + $name + '"') -IgnoreExitCode | Out-Null
         Invoke-ScCommand -Arguments ('delete "' + $name + '"') -IgnoreExitCode | Out-Null
     }
 
-    Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-ZapretRuntimeProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
     Remove-ZapretManualSession
 
     $zapretKey = 'HKLM:\System\CurrentControlSet\Services\zapret'
@@ -928,34 +1166,32 @@ function Remove-ZapretServices {
         Start-Sleep -Milliseconds 200
     }
 
-    # Старый тестовый UI мог оставить пустую ветку реестра, а SCM иногда держит
-    # удалённую службу в состоянии marked for deletion несколько сотен миллисекунд.
-    if (-not (Get-Service -Name 'zapret' -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $zapretKey)) {
-        Remove-Item -LiteralPath $zapretKey -Recurse -Force -ErrorAction SilentlyContinue
+    if ((Get-Service -Name 'zapret' -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $zapretKey)) {
+        throw 'SCM ещё не удалил службу zapret. Закройте окна управления службами и повторите операцию; при сохранении ошибки потребуется перезагрузка.'
     }
 
-    if (Get-Service -Name 'zapret' -ErrorAction SilentlyContinue) {
-        throw 'Служба zapret ещё помечена на удаление. Закройте другие окна управления службами и повторите операцию.'
-    }
 }
 
 function ConvertTo-ZapretServiceArguments {
     param([Parameter(Mandatory=$true)][string]$Arguments)
 
-    # Сохраняем совместимость с уже работающими профилями UI. Значения после
-    # первого "=" переводятся в отдельный аргумент; внутренние host=... не меняются.
-    return [regex]::Replace($Arguments, '(?<!\S)(--[^\s=]+)=', '$1 ')
+    # Значения необязательных getopt-параметров должны оставаться после "=".
+    return $Arguments
 }
 
 function Get-ZapretServiceDefinition {
     param([Parameter(Mandatory=$true)][string]$StrategyPath)
 
-    $winws = Get-ZapretPath 'bin\winws.exe'
+    $winws = Get-ZapretEnginePath -StrategyPath $StrategyPath
     if (-not (Test-Path -LiteralPath $winws)) { throw "Не найден $winws" }
     if (-not (Test-Path -LiteralPath $StrategyPath)) { throw "Не найдена стратегия: $StrategyPath" }
 
     $rawArgs = Get-StrategyArgumentText -Path $StrategyPath -Expand
     $serviceArgs = ConvertTo-ZapretServiceArguments -Arguments $rawArgs
+    if ([IO.Path]::GetFileName($winws) -eq 'winws2.exe' -and $serviceArgs -notmatch '(?i)(?:^|\s)--chdir(?:\s|$|=)') {
+        $serviceArgs = '--chdir ' + $serviceArgs
+    }
+    Initialize-ZapretUserLists
     $binaryPath = '"' + $winws + '"   ' + $serviceArgs
 
     return [PSCustomObject]@{
@@ -1002,6 +1238,7 @@ function Get-ZapretServiceFailureDetails {
 }
 
 function Stop-ZapretServiceForReconfigure {
+    Assert-ZapretServiceOwnership
     $service = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
     if (-not $service) { return }
 
@@ -1014,7 +1251,7 @@ function Stop-ZapretServiceForReconfigure {
 
     # winws может завершаться на несколько сотен миллисекунд позже статуса SCM.
     $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Process -Name 'winws' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+    while ((Get-ZapretRuntimeProcesses) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 150
     }
 }
@@ -1070,10 +1307,13 @@ function Set-ZapretServiceStrategy {
     param(
         [Parameter(Mandatory=$true)][string]$StrategyPath,
         [switch]$CreateIfMissing,
+        [switch]$SkipStart,
         [int]$StartTimeoutSeconds = 18,
         [int]$StabilizationMs = 700
     )
 
+    Assert-ZapretServiceOwnership
+    $before = Get-ZapretServiceState
     $definition = Get-ZapretServiceDefinition -StrategyPath $StrategyPath
     $service = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
     if (-not $service) {
@@ -1081,12 +1321,21 @@ function Set-ZapretServiceStrategy {
         return New-ZapretServiceFromStrategy -StrategyPath $StrategyPath -StartTimeoutSeconds $StartTimeoutSeconds -StabilizationMs $StabilizationMs
     }
 
+    try {
     Stop-ZapretServiceForReconfigure
-    $configArguments = 'config zapret binPath= "' + $definition.EscapedBinaryPath + '" start= auto'
+    $startType = Get-ZapretServiceStartArgument $before
+    $configArguments = 'config zapret binPath= "' + $definition.EscapedBinaryPath + '" start= ' + $startType
     Invoke-ScCommand -Arguments $configArguments | Out-Null
-    Invoke-ScCommand -Arguments 'description zapret "Zapret DPI bypass software"' -IgnoreExitCode | Out-Null
     Set-ZapretServiceMarker -StrategyName $definition.StrategyName
-    Start-ZapretConfiguredService -StrategyName $definition.StrategyName -TimeoutSeconds $StartTimeoutSeconds -StabilizationMs $StabilizationMs
+    if (-not $SkipStart) {
+        Start-ZapretConfiguredService -StrategyName $definition.StrategyName -TimeoutSeconds $StartTimeoutSeconds -StabilizationMs $StabilizationMs
+    }
+    } catch {
+        $reason = $_.Exception.Message
+        try { Restore-ZapretRuntimeState $before }
+        catch { $reason += ' Откат службы не завершён: ' + $_.Exception.Message }
+        throw $reason
+    }
     return $definition.StrategyName
 }
 
@@ -1094,12 +1343,22 @@ function Install-ZapretService {
     param([Parameter(Mandatory=$true)][string]$StrategyPath)
 
     if (-not (Test-IsAdministrator)) { throw 'Для установки службы требуются права администратора.' }
-    Remove-ZapretServices
+    # Проверяем команду до удаления работающей службы.
+    [void](Get-ZapretServiceDefinition -StrategyPath $StrategyPath)
+    $before = Get-ZapretServiceState
     Enable-TcpTimestamps
-    return New-ZapretServiceFromStrategy -StrategyPath $StrategyPath
+    if ($before.ServiceInstalled) { return Set-ZapretServiceStrategy -StrategyPath $StrategyPath }
+    Remove-ZapretServices
+    try { return New-ZapretServiceFromStrategy -StrategyPath $StrategyPath }
+    catch {
+        $reason = $_.Exception.Message
+        try { Remove-ZapretServices } catch { $reason += ' Очистка службы не завершена: ' + $_.Exception.Message }
+        throw $reason
+    }
 }
 
 function Restart-ZapretService {
+    Assert-ZapretServiceOwnership
     $state = Get-ZapretServiceState
     if (-not $state.ServiceInstalled) { throw 'Служба zapret не установлена или повреждена.' }
     Restart-Service -Name 'zapret' -Force -ErrorAction Stop
@@ -1116,18 +1375,38 @@ function Start-ZapretStandalone {
         throw 'Сначала удалите или переустановите службу zapret: ручной запуск конфликтует с её записью.'
     }
 
-    Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $definition = Get-ZapretServiceDefinition -StrategyPath $StrategyPath
+    Get-ZapretRuntimeProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
     Remove-ZapretManualSession
     Enable-TcpTimestamps
-    $winws = Get-ZapretPath 'bin\winws.exe'
-    $args = Get-StrategyArgumentText -Path $StrategyPath -Expand
+    $winws = $definition.Winws
+    $args = $definition.RawArguments
     $process = Start-Process -FilePath $winws -ArgumentList $args -WorkingDirectory (Split-Path -Parent $winws) -WindowStyle Hidden -PassThru
+    Start-Sleep -Milliseconds 700
+    $process.Refresh()
+    if ($process.HasExited) { throw "Движок $([IO.Path]::GetFileName($winws)) завершился при запуске (код $($process.ExitCode))." }
     Set-ZapretManualSession -Process $process -StrategyPath $StrategyPath
     return $process
 }
 
+function Set-ZapretStandaloneStrategy {
+    param([Parameter(Mandatory=$true)][string]$StrategyPath)
+    $before = Get-ZapretRuntimeSnapshot
+    if ($before.WinwsRunning -and -not $before.ManualStrategyPath -and -not $before.PSObject.Properties['ManualArguments']) {
+        throw 'Не удалось сохранить команду активного ручного процесса. Остановите его явно перед сменой стратегии.'
+    }
+    [void](Get-ZapretServiceDefinition $StrategyPath)
+    try { return Start-ZapretStandalone -StrategyPath $StrategyPath }
+    catch {
+        $reason = $_.Exception.Message
+        try { Restore-ZapretRuntimeState $before }
+        catch { $reason += ' Восстановление ручного режима не завершено: ' + $_.Exception.Message }
+        throw $reason
+    }
+}
+
 function Stop-ZapretStandalone {
-    Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-ZapretRuntimeProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
     Remove-ZapretManualSession
 }
 
@@ -1136,7 +1415,12 @@ function Restart-ActiveZapret {
 
     $state = Get-ZapretServiceState
     if ($state.ServiceInstalled) {
-        Restart-ZapretService
+        $strategy = if ($state.Strategy) { Find-ZapretStrategyByProfileName -ProfileName $state.Strategy } else { $null }
+        if (-not $strategy) { throw 'Не найдена стратегия установленной службы. Выберите её в разделе «Статус» и примените.' }
+        # Game Filter и YouTube WS встроены в ImagePath: простой Restart-Service
+        # оставит старые значения, поэтому пересобираем команду из активного BAT.
+        Set-ZapretServiceStrategy -StrategyPath $strategy.FullName -SkipStart:($state.ServiceStatus -eq 'Stopped') | Out-Null
+        if ($state.ServiceStatus -eq 'Stopped') { return 'Команда службы обновлена. Служба остаётся остановленной.' }
         return 'Служба zapret автоматически перезапущена.'
     }
 
@@ -1176,8 +1460,9 @@ function Set-ActiveFake {
     )
     $activeName = if ($Type -eq 'discord') { 'ACTIVE_DISCORD_UDP.bin' } else { 'ACTIVE_GAME_UDP.bin' }
     $destination = Get-ZapretPath (Join-Path 'bin' $activeName)
+    if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf) -or (Get-Item -LiteralPath $SourcePath).Length -eq 0) { throw 'Выбран пустой или отсутствующий fake-файл.' }
     if (Test-Path -LiteralPath $destination) { Backup-ZapretFile -Path $destination | Out-Null }
-    Copy-Item -LiteralPath $SourcePath -Destination $destination -Force
+    Write-ZapretFileBytes -Path $destination -Bytes ([IO.File]::ReadAllBytes($SourcePath))
 }
 
 function Test-ZapretFileContentEqual {
@@ -1193,10 +1478,24 @@ function Test-ZapretFileContentEqual {
 function New-ZapretFileSnapshot {
     param([Parameter(Mandatory=$true)][string]$Path)
     $exists = Test-Path -LiteralPath $Path -PathType Leaf
+    $bytes = if ($exists) { ,([IO.File]::ReadAllBytes($Path)) } else { $null }
     return [PSCustomObject]@{
-        Path = $Path
+        Path = [IO.Path]::GetFullPath($Path)
         Exists = $exists
-        Bytes = if ($exists) { [System.IO.File]::ReadAllBytes($Path) } else { $null }
+        Bytes = $bytes
+        Fingerprint = if ($exists) { Get-ZapretBytesFingerprint $bytes } else { $null }
+    }
+}
+
+function Restore-ZapretWrittenFiles {
+    param([object[]]$Snapshots, [hashtable]$Journal)
+    foreach ($saved in $Snapshots) {
+        if (-not $Journal.ContainsKey($saved.Path)) { continue }
+        try {
+            $current = if (Test-Path -LiteralPath $saved.Path -PathType Leaf) { Get-ZapretStrategyFingerprint $saved.Path } else { $null }
+            if ($current -ne $Journal[$saved.Path]) { throw "Файл изменён извне после записи; автоматическая перезапись отменена: $($saved.Path)" }
+            Restore-ZapretFileSnapshot $saved
+        } catch { $_.Exception.Message }
     }
 }
 
@@ -1207,9 +1506,24 @@ function Restore-ZapretFileSnapshot {
         if ($parent -and -not (Test-Path -LiteralPath $parent)) {
             New-Item -ItemType Directory -Path $parent -Force | Out-Null
         }
-        [System.IO.File]::WriteAllBytes($Snapshot.Path, [byte[]]$Snapshot.Bytes)
+        Write-ZapretFileBytes -Path $Snapshot.Path -Bytes ([byte[]]$Snapshot.Bytes)
     } else {
-        Remove-Item -LiteralPath $Snapshot.Path -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $Snapshot.Path) { Remove-Item -LiteralPath $Snapshot.Path -Force -ErrorAction Stop }
+    }
+}
+
+function Get-ZapretSettingsSnapshot {
+    foreach ($relative in @('utils\game_filter.enabled','utils\youtube_ws.enabled','lists\ipset-all.txt','bin\ACTIVE_DISCORD_UDP.bin','bin\ACTIVE_GAME_UDP.bin')) {
+        $path = Get-ZapretPath $relative
+        [PSCustomObject]@{ Path=$path; Fingerprint=if (Test-Path -LiteralPath $path -PathType Leaf) { Get-ZapretStrategyFingerprint $path } else { $null } }
+    }
+}
+
+function Assert-ZapretSettingsSnapshot {
+    param([Parameter(Mandatory=$true)][object[]]$Snapshot)
+    foreach ($file in $Snapshot) {
+        $current = if (Test-Path -LiteralPath $file.Path -PathType Leaf) { Get-ZapretStrategyFingerprint $file.Path } else { $null }
+        if ($current -ne $file.Fingerprint) { throw "Настройки изменены другим процессом. Перечитайте состояние перед применением: $($file.Path)" }
     }
 }
 
@@ -1220,13 +1534,23 @@ function Apply-ZapretSettingsTransaction {
         [Parameter(Mandatory=$true)][ValidateSet('loaded','none','any')][string]$IpsetMode,
         [string]$DiscordFakePath,
         [string]$GameFakePath,
+        [string]$GameTCPRange,
+        [string]$GameUDPRange,
+        [ValidateSet('disabled','ws-fake','ws-disorder','ws-disorder2')][string]$YoutubeWSMode,
         [string]$PreferredStrategyPath
     )
 
     $gameModePath = Get-ZapretPath 'utils\game_filter.enabled'
+    $youtubeWSPath = Get-ZapretPath 'utils\youtube_ws.enabled'
+    $gameSettings = Get-GameFilterSettings
+    if (-not $PSBoundParameters.ContainsKey('GameTCPRange')) { $GameTCPRange = $gameSettings.TCP }
+    if (-not $PSBoundParameters.ContainsKey('GameUDPRange')) { $GameUDPRange = $gameSettings.UDP }
+    $GameTCPRange = ConvertTo-GameFilterRange $GameTCPRange
+    $GameUDPRange = ConvertTo-GameFilterRange $GameUDPRange
+    if (-not $PSBoundParameters.ContainsKey('YoutubeWSMode')) { $YoutubeWSMode = Get-YoutubeWSMode }
     $ipsetPath = Get-ZapretPath 'lists\ipset-all.txt'
     $ipsetBackupPath = "$ipsetPath.backup"
-    $ipsetSnapshotPath = Join-Path (Get-ZapretUiInternalDataDirectory) 'ipset-upstream.snapshot.txt'
+    $ipsetSnapshotPath = Join-Path (Get-ZapretUiInternalDataDirectory) ('ipset-upstream-' + (Get-ZapretProjectIdentity) + '.snapshot.txt')
     $discordActivePath = Get-ZapretPath 'bin\ACTIVE_DISCORD_UDP.bin'
     $gameActivePath = Get-ZapretPath 'bin\ACTIVE_GAME_UDP.bin'
 
@@ -1237,7 +1561,8 @@ function Apply-ZapretSettingsTransaction {
     }
 
     $changes = New-Object 'System.Collections.Generic.List[string]'
-    if ((Get-GameFilterMode) -ne $GameFilterMode) { [void]$changes.Add('Game Filter') }
+    if ($gameSettings.Mode -ne $GameFilterMode -or $gameSettings.TCP -ne $GameTCPRange -or $gameSettings.UDP -ne $GameUDPRange) { [void]$changes.Add('Game Filter') }
+    if ((Get-YoutubeWSMode) -ne $YoutubeWSMode) { [void]$changes.Add('YouTube WS') }
     if ((Get-IpsetMode) -ne $IpsetMode) { [void]$changes.Add('IPSet Filter') }
     if ($DiscordFakePath -and -not (Test-ZapretFileContentEqual -FirstPath $DiscordFakePath -SecondPath $discordActivePath)) { [void]$changes.Add('Discord fake') }
     if ($GameFakePath -and -not (Test-ZapretFileContentEqual -FirstPath $GameFakePath -SecondPath $gameActivePath)) { [void]$changes.Add('Game Filter fake') }
@@ -1248,6 +1573,7 @@ function Apply-ZapretSettingsTransaction {
 
     $snapshots = @(
         New-ZapretFileSnapshot -Path $gameModePath
+        New-ZapretFileSnapshot -Path $youtubeWSPath
         New-ZapretFileSnapshot -Path $ipsetPath
         New-ZapretFileSnapshot -Path $ipsetBackupPath
         New-ZapretFileSnapshot -Path $ipsetSnapshotPath
@@ -1256,13 +1582,25 @@ function Apply-ZapretSettingsTransaction {
     )
 
     Write-ZapretUiLog -Category 'Settings' -Message ("Транзакционное применение: " + ($changes -join ', ')) | Out-Null
+    $previousState = Get-ZapretRuntimeSnapshot
+    if ($previousState.WinwsRunning -and -not $previousState.ServiceInstalled) {
+        if (-not $previousState.ManualStrategyPath) { throw 'Не удалось определить активную ручную стратегию для перезапуска и отката.' }
+        $PreferredStrategyPath = $previousState.ManualStrategyPath
+    }
+    $previousJournal = $script:WriteJournal
+    $script:WriteJournal = @{}
     try {
-        if ($changes -contains 'Game Filter') { Set-GameFilterMode -Mode $GameFilterMode }
+        Assert-ZapretSettingsSnapshot $snapshots
+        if ($changes -contains 'Game Filter') { Set-GameFilterMode -Mode $GameFilterMode -TCPRange $GameTCPRange -UDPRange $GameUDPRange }
+        if ($changes -contains 'YouTube WS') { Set-YoutubeWSMode -Mode $YoutubeWSMode }
         if ($changes -contains 'IPSet Filter') { Set-IpsetMode -Mode $IpsetMode }
         if ($changes -contains 'Discord fake') { Set-ActiveFake -Type discord -SourcePath $DiscordFakePath }
         if ($changes -contains 'Game Filter fake') { Set-ActiveFake -Type game -SourcePath $GameFakePath }
 
         if ((Get-GameFilterMode) -ne $GameFilterMode) { throw 'Проверка Game Filter после записи не пройдена.' }
+        $actualGame = Get-GameFilterSettings
+        if ($actualGame.TCP -ne $GameTCPRange -or $actualGame.UDP -ne $GameUDPRange) { throw 'Проверка диапазонов Game Filter после записи не пройдена.' }
+        if ((Get-YoutubeWSMode) -ne $YoutubeWSMode) { throw 'Проверка YouTube WS после записи не пройдена.' }
         if ((Get-IpsetMode) -ne $IpsetMode) { throw 'Проверка IPSet Filter после записи не пройдена.' }
         if ($DiscordFakePath -and -not (Test-ZapretFileContentEqual -FirstPath $DiscordFakePath -SecondPath $discordActivePath)) { throw 'Проверка Discord fake после копирования не пройдена.' }
         if ($GameFakePath -and -not (Test-ZapretFileContentEqual -FirstPath $GameFakePath -SecondPath $gameActivePath)) { throw 'Проверка Game Filter fake после копирования не пройдена.' }
@@ -1278,18 +1616,25 @@ function Apply-ZapretSettingsTransaction {
     } catch {
         $reason = $_.Exception.Message
         $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
-        foreach ($snapshot in $snapshots) {
-            try { Restore-ZapretFileSnapshot -Snapshot $snapshot }
-            catch { [void]$rollbackErrors.Add("$($snapshot.Path): $($_.Exception.Message)") }
-        }
+        $journal = $script:WriteJournal
+        $script:WriteJournal = $previousJournal
+        foreach ($errorText in @(Restore-ZapretWrittenFiles -Snapshots $snapshots -Journal $journal)) { [void]$rollbackErrors.Add($errorText) }
 
-        try { [void](Restart-ActiveZapret -PreferredStrategyPath $PreferredStrategyPath) }
+        try {
+            if ($rollbackErrors.Count -gt 0) { throw 'Перезапуск отменён из-за конфликта восстановления файлов.' }
+            if (($previousState.PSObject.Properties['ImagePath'] -and $previousState.ServiceInstalled) -or
+                $previousState.PSObject.Properties['ManualArguments']) {
+                Restore-ZapretRuntimeState $previousState
+            } elseif ($previousState.WinwsRunning -and -not $previousState.ServiceInstalled) {
+                Start-ZapretStandalone -StrategyPath $PreferredStrategyPath | Out-Null
+            } elseif ($previousState.ServiceInstalled) { [void](Restart-ActiveZapret -PreferredStrategyPath $PreferredStrategyPath) }
+        }
         catch { [void]$rollbackErrors.Add("перезапуск после отката: $($_.Exception.Message)") }
 
         $rollbackText = if ($rollbackErrors.Count -eq 0) { 'Исходные файлы восстановлены.' } else { 'Откат выполнен не полностью: ' + ($rollbackErrors -join '; ') }
         Write-ZapretUiLog -Level 'ERROR' -Category 'Settings' -Message "Ошибка применения: $reason. $rollbackText" | Out-Null
         throw "Не удалось применить изменения: $reason $rollbackText"
-    }
+    } finally { $script:WriteJournal = $previousJournal }
 }
 
 function Initialize-ZapretUserLists {
@@ -1349,77 +1694,80 @@ function Read-ZapretList {
 function Save-ZapretList {
     param(
         [Parameter(Mandatory=$true)][string]$Path,
-        [AllowEmptyString()][string]$Content
+        [AllowEmptyString()][string]$Content,
+        [string]$ExpectedFingerprint
     )
     if (Test-Path -LiteralPath $Path) { Backup-ZapretFile -Path $Path | Out-Null }
-    Write-Utf8Text -Path $Path -Content $Content
+    Write-ZapretFileBytes -Path $Path -Bytes ($script:Utf8NoBom.GetBytes([string]$Content)) -ExpectedFingerprint $ExpectedFingerprint
 }
 
 function Update-ZapretIpset {
     $url = 'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt'
     $destination = Get-ZapretPath 'lists\ipset-all.txt'
-    $snapshot = Join-Path (Get-ZapretUiInternalDataDirectory) 'ipset-upstream.snapshot.txt'
-    $temp = "$destination.download"
-
-    Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20 -OutFile $temp
-    if ((Get-Item -LiteralPath $temp).Length -lt 10) { throw 'Скачанный IPSet выглядит пустым.' }
-
-    $newUpstream = @([System.IO.File]::ReadAllLines($temp) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $reference = if (Test-Path -LiteralPath $snapshot) {
-        @([System.IO.File]::ReadAllLines($snapshot) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    } else {
-        $newUpstream
-    }
-
-    $referenceSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($line in $reference) { [void]$referenceSet.Add($line) }
-
-    $custom = New-Object 'System.Collections.Generic.List[string]'
-    if (Test-Path -LiteralPath $destination) {
-        foreach ($line in [System.IO.File]::ReadAllLines($destination)) {
-            $trimmed = $line.Trim()
-            if (-not $trimmed) { continue }
-            if (-not $referenceSet.Contains($trimmed)) { [void]$custom.Add($trimmed) }
+    $snapshot = Join-Path (Get-ZapretUiInternalDataDirectory) ('ipset-upstream-' + (Get-ZapretProjectIdentity) + '.snapshot.txt')
+    $backup = "$destination.backup"
+    $temp = "$destination.$([guid]::NewGuid().ToString('N')).download"
+    $mode = Get-IpsetMode
+    if ($mode -eq 'invalid') { throw 'Текущий IPSet повреждён. Исправьте его в разделе «Списки» или выберите режим фильтра перед обновлением.' }
+    $snapshots = @($destination, $backup, $snapshot | ForEach-Object { New-ZapretFileSnapshot $_ })
+    $previousJournal = $script:WriteJournal
+    $script:WriteJournal = @{}
+    try {
+        Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20 -OutFile $temp -ErrorAction Stop
+        $newUpstream = @(Get-ZapretIpsetRecords $temp | Where-Object { $_ -ne '203.0.113.113/32' })
+        if ($newUpstream.Count -eq 0) { throw 'Получен пустой IPSet.' }
+        $reference = if (Test-IpsetLoadedContent $snapshot) { @(Get-ZapretIpsetRecords $snapshot) } else { $newUpstream }
+        $referenceSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($line in $reference) { [void]$referenceSet.Add($line) }
+        $custom = New-Object 'System.Collections.Generic.List[string]'
+        $source = if ($mode -eq 'loaded') { $destination } else { $backup }
+        if (Test-Path -LiteralPath $source) {
+            [void]@(Get-ZapretIpsetRecords $source)
+            foreach ($line in [IO.File]::ReadAllLines($source)) {
+                $trimmed = $line.Trim()
+                $record = ($trimmed -split '#', 2)[0].Trim()
+                if (-not $trimmed -or $record -eq '203.0.113.113/32' -or $trimmed -eq '# Custom entries preserved by Zapret UI') { continue }
+                if (-not $record -or -not $referenceSet.Contains($record)) { [void]$custom.Add($trimmed) }
+            }
         }
-        Copy-Item -LiteralPath $destination -Destination "$destination.backup" -Force
-        Backup-ZapretFile -Path $destination | Out-Null
-    }
-
-    $combined = New-Object 'System.Collections.Generic.List[string]'
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($line in $newUpstream) {
-        if ($seen.Add($line)) { [void]$combined.Add($line) }
-    }
-    if ($custom.Count -gt 0) {
-        [void]$combined.Add('')
-        [void]$combined.Add('# Custom entries preserved by Zapret UI')
-        foreach ($line in $custom) {
+        $combined = New-Object 'System.Collections.Generic.List[string]'
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($line in @($newUpstream) + @($custom.ToArray())) {
             if ($seen.Add($line)) { [void]$combined.Add($line) }
         }
-    }
-
-    [System.IO.File]::WriteAllLines($destination, $combined.ToArray(), $script:Utf8NoBom)
-    Write-Utf8Text -Path $snapshot -Content (($newUpstream -join "`r`n") + "`r`n")
-    Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
-
-    return [PSCustomObject]@{
-        Lines = $combined.Count
-        UpstreamLines = $newUpstream.Count
-        PreservedCustomLines = $custom.Count
-        Path = $destination
+        Assert-ZapretSettingsSnapshot $snapshots
+        if (Test-Path -LiteralPath $destination) { Backup-ZapretFile $destination | Out-Null }
+        $content = ($combined.ToArray() -join "`r`n") + "`r`n"
+        Write-Utf8Text $backup $content
+        Write-Utf8Text $snapshot (($newUpstream -join "`r`n") + "`r`n")
+        if ($mode -eq 'loaded') { Write-Utf8Text $destination $content }
+        return [PSCustomObject]@{ Lines=$combined.Count; UpstreamLines=$newUpstream.Count; PreservedCustomLines=$custom.Count; Path=$destination; Mode=$mode }
+    } catch {
+        $reason = $_.Exception.Message
+        $rollback = New-Object 'System.Collections.Generic.List[string]'
+        $journal = $script:WriteJournal
+        $script:WriteJournal = $previousJournal
+        foreach ($errorText in @(Restore-ZapretWrittenFiles -Snapshots $snapshots -Journal $journal)) { [void]$rollback.Add($errorText) }
+        if ($rollback.Count) { $reason += ' Ошибка восстановления: ' + ($rollback -join '; ') }
+        throw $reason
+    } finally {
+        $script:WriteJournal = $previousJournal
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
     }
 }
 
 function Get-ZapretLocalVersion {
+    # В 2.0.0 номер находится в service.bat; старый .service\version.txt
+    # может остаться после обновления поверх предыдущего релиза.
+    $serviceBat = Resolve-ZapretServiceScriptPath
+    $first = Get-Content -LiteralPath $serviceBat -TotalCount 20 | Select-String -Pattern 'LOCAL_VERSION=([^"\s]+)' | Select-Object -First 1
+    if ($first -and $first.Matches.Count -gt 0) { return $first.Matches[0].Groups[1].Value }
     $versionPath = Get-ZapretPath '.service\version.txt'
     if (Test-Path -LiteralPath $versionPath) {
         $v = ((Get-Content -LiteralPath $versionPath -ErrorAction SilentlyContinue | Select-Object -First 1) + '').Trim()
         if ($v) { return $v }
     }
 
-    $serviceBat = Resolve-ZapretServiceScriptPath
-    $first = Get-Content -LiteralPath $serviceBat -TotalCount 20 | Select-String -Pattern 'LOCAL_VERSION=([^"\s]+)' | Select-Object -First 1
-    if ($first -and $first.Matches.Count -gt 0) { return $first.Matches[0].Groups[1].Value }
     return 'unknown'
 }
 
@@ -1442,21 +1790,23 @@ function Get-ZapretLatestReleaseInfo {
     }
 }
 
+function Get-ZapretRawLatestVersion {
+    $url = 'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt'
+    return ((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10).Content + '').Trim() -replace '^[vV]', ''
+}
+
 function Get-ZapretLatestVersion {
     try { return (Get-ZapretLatestReleaseInfo).Version }
-    catch {
-        $url = 'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt'
-        return ((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10).Content + '').Trim() -replace '^[vV]', ''
-    }
+    catch { return Get-ZapretRawLatestVersion }
 }
 
 function Compare-ZapretVersion {
     param([string]$Left, [string]$Right)
-    $leftValue = (($Left + '').Trim() -replace '^[vV]', '').ToLowerInvariant()
-    $rightValue = (($Right + '').Trim() -replace '^[vV]', '').ToLowerInvariant()
+    $leftValue = ((($Left + '').Trim() -replace '^[vV]', '') -split '\+',2)[0].ToLowerInvariant()
+    $rightValue = ((($Right + '').Trim() -replace '^[vV]', '') -split '\+',2)[0].ToLowerInvariant()
     if ($leftValue -eq $rightValue) { return 0 }
 
-    $pattern = '^(?<core>\d+(?:\.\d+)*)(?<suffix>[a-z].*)?$'
+    $pattern = '^(?<core>\d+(?:\.\d+)*)(?<suffix>[-a-z].*)?$'
     $leftMatch = [regex]::Match($leftValue, $pattern)
     $rightMatch = [regex]::Match($rightValue, $pattern)
     if ($leftMatch.Success -and $rightMatch.Success) {
@@ -1472,12 +1822,68 @@ function Compare-ZapretVersion {
         $leftSuffix = $leftMatch.Groups['suffix'].Value
         $rightSuffix = $rightMatch.Groups['suffix'].Value
         if ($leftSuffix -eq $rightSuffix) { return 0 }
-        if (-not $leftSuffix) { return -1 }
-        if (-not $rightSuffix) { return 1 }
+        if (-not $leftSuffix) { if ($rightSuffix.StartsWith('-')) { return 1 }; return -1 }
+        if (-not $rightSuffix) { if ($leftSuffix.StartsWith('-')) { return -1 }; return 1 }
+        if ($leftSuffix.StartsWith('-') -and $rightSuffix.StartsWith('-')) {
+            $leftIds = $leftSuffix.Substring(1).Split('.')
+            $rightIds = $rightSuffix.Substring(1).Split('.')
+            for ($i=0; $i -lt [Math]::Min($leftIds.Count,$rightIds.Count); $i++) {
+                $l=$leftIds[$i]; $r=$rightIds[$i]
+                if ($l -eq $r) { continue }
+                $ln=$l -match '^\d+$'; $rn=$r -match '^\d+$'
+                if ($ln -and $rn) {
+                    $l=$l.TrimStart('0'); $r=$r.TrimStart('0')
+                    if ($l.Length -ne $r.Length) { return [Math]::Sign($l.Length-$r.Length) }
+                } elseif ($ln -ne $rn) { if ($ln) { return -1 }; return 1 }
+                $difference=[Math]::Sign([string]::CompareOrdinal($l,$r))
+                if ($difference -ne 0) { return $difference }
+            }
+            return [Math]::Sign($leftIds.Count-$rightIds.Count)
+        }
         return [Math]::Sign([string]::CompareOrdinal($leftSuffix, $rightSuffix))
     }
 
     return [Math]::Sign([string]::CompareOrdinal($leftValue, $rightValue))
+}
+
+function Get-ZapretUiVersionStatus {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)]
+        [ValidatePattern('^\d+\.\d+\.\d+(?:\.\d+)?$')]
+        [string]$LocalVersion
+    )
+
+    $sourceUrl = 'https://raw.githubusercontent.com/Eternitias/ZapretUI/main/ZapretUI/ZapretUI.ps1'
+    $latest = $null
+    $errorText = $null
+    $comparison = 0
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $response = Invoke-WebRequest -Uri $sourceUrl -Headers @{
+            'User-Agent' = 'ZapretUI'
+            'Cache-Control' = 'no-cache'
+        } -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
+        # Читаем только объявление версии. Загруженный PowerShell не выполняется.
+        $match = [regex]::Match([string]$response.Content, '(?m)^\s*\$script:UiVersion\s*=\s*[''"](?<version>\d+\.\d+\.\d+(?:\.\d+)?)[''"]\s*(?:#.*)?$')
+        if (-not $match.Success) { throw 'В репозитории не найден корректный номер версии ZapretUI.' }
+        $latest = $match.Groups['version'].Value
+        $comparison = ([version]$LocalVersion).CompareTo([version]$latest)
+    } catch {
+        $latest = $null
+        $errorText = $_.Exception.Message
+    }
+
+    return [PSCustomObject]@{
+        Local = $LocalVersion
+        Latest = $latest
+        SourceUrl = $sourceUrl
+        RepositoryUrl = 'https://github.com/Eternitias/ZapretUI'
+        UpToDate = [bool]($latest -and $comparison -eq 0)
+        UpdateAvailable = [bool]($latest -and $comparison -lt 0)
+        LocalIsNewer = [bool]($latest -and $comparison -gt 0)
+        Error = $errorText
+    }
 }
 
 function Get-ZapretVersionStatus {
@@ -1489,16 +1895,17 @@ function Get-ZapretVersionStatus {
         $latest = $release.Version
         $releaseUrl = $release.ReleaseUrl
     } catch {
-        try { $latest = Get-ZapretLatestVersion } catch { $latest = $null }
+        try { $latest = Get-ZapretRawLatestVersion } catch { $latest = $null }
     }
-    $comparison = if ($latest) { Compare-ZapretVersion -Left $local -Right $latest } else { 0 }
+    $knownLocal = $local -match '^\d+(?:\.\d+)*'
+    $comparison = if ($latest -and $knownLocal) { Compare-ZapretVersion -Left $local -Right $latest } else { 0 }
     [PSCustomObject]@{
         Local = $local
         Latest = $latest
         ReleaseUrl = $releaseUrl
-        UpToDate = [bool]($latest -and ($comparison -eq 0))
-        UpdateAvailable = [bool]($latest -and ($comparison -lt 0))
-        LocalIsNewer = [bool]($latest -and ($comparison -gt 0))
+        UpToDate = [bool]($latest -and $knownLocal -and ($comparison -eq 0))
+        UpdateAvailable = [bool]($latest -and $knownLocal -and ($comparison -lt 0))
+        LocalIsNewer = [bool]($latest -and $knownLocal -and ($comparison -gt 0))
     }
 }
 
@@ -1519,7 +1926,7 @@ function Backup-ZapretHostsFile {
     if (-not (Test-Path -LiteralPath $hosts)) { return $null }
     $backupDir = Get-ZapretUiBackupDirectory
     if (-not (Test-Path -LiteralPath $backupDir)) { New-Item -ItemType Directory -Path $backupDir -Force | Out-Null }
-    $backup = Join-Path $backupDir ("hosts.{0}.bak" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $backup = Join-Path $backupDir ("hosts.{0}.{1}.bak" -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), [guid]::NewGuid().ToString('N').Substring(0,8))
     Copy-Item -LiteralPath $hosts -Destination $backup -Force
     return $backup
 }
@@ -1536,6 +1943,18 @@ function Remove-ZapretHostsEntries {
         if ($trimmed) { [void]$repoSet.Add($trimmed) }
     }
 
+    $depth = 0
+    foreach ($line in $CurrentLines) {
+        $marker = ([string]$line).Trim()
+        if ($marker -eq $script:HostsBeginMarker) {
+            if ($depth -ne 0) { throw 'Повреждён управляемый блок hosts: вложенный BEGIN. Файл не изменён.' }
+            $depth = 1
+        } elseif ($marker -eq $script:HostsEndMarker) {
+            if ($depth -ne 1) { throw 'Повреждён управляемый блок hosts: END без BEGIN. Файл не изменён.' }
+            $depth = 0
+        }
+    }
+    if ($depth -ne 0) { throw 'Повреждён управляемый блок hosts: отсутствует END. Файл не изменён.' }
     $output = New-Object 'System.Collections.Generic.List[string]'
     $insideManagedBlock = $false
     $removed = 0
@@ -1566,7 +1985,11 @@ function Remove-ZapretHostsEntries {
 }
 
 function Flush-ZapretDnsCache {
-    $null = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\ipconfig.exe') -ArgumentList '/flushdns' -WindowStyle Hidden -Wait -PassThru
+    try {
+        $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\ipconfig.exe') -ArgumentList '/flushdns' -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+        if ($process.ExitCode -ne 0) { throw "ipconfig: код $($process.ExitCode)" }
+    } catch { Write-ZapretUiLog -Level 'WARN' -Category 'Hosts' -Message ("Hosts сохранён, но DNS-кэш не очищен: " + $_.Exception.Message) | Out-Null }
+
 }
 
 function Update-ZapretHostsFile {
@@ -1591,7 +2014,7 @@ function Update-ZapretHostsFile {
     [void]$output.Add($script:HostsEndMarker)
     [void]$output.Add('')
 
-    [System.IO.File]::WriteAllLines($hosts, $output.ToArray(), $script:Utf8NoBom)
+    Write-Utf8Text -Path $hosts -Content (($output.ToArray() -join [Environment]::NewLine) + [Environment]::NewLine)
     Flush-ZapretDnsCache
 
     return [PSCustomObject]@{
@@ -1624,7 +2047,7 @@ function Reset-ZapretHostsFile {
     $output = New-Object 'System.Collections.Generic.List[string]'
     foreach ($line in $cleaned.Lines) { [void]$output.Add($line) }
     if ($output.Count -gt 0) { [void]$output.Add('') }
-    [System.IO.File]::WriteAllLines($hosts, $output.ToArray(), $script:Utf8NoBom)
+    Write-Utf8Text -Path $hosts -Content (($output.ToArray() -join [Environment]::NewLine) + [Environment]::NewLine)
     Flush-ZapretDnsCache
 
     return [PSCustomObject]@{
@@ -1663,12 +2086,13 @@ function Invoke-ZapretDiagnostics {
     Add-ItemResult 'Base Filtering Engine' $(if ($bfe -and $bfe.Status -eq 'Running') { 'OK' } else { 'ERROR' }) $(if ($bfe) { $bfe.Status.ToString() } else { 'Служба не найдена' })
 
     $timestampsOutput = ''
-    try { $timestampsOutput = (& netsh.exe interface tcp show global 2>$null | Out-String) } catch {}
+    try { $timestampsOutput = (& (Join-Path $env:SystemRoot 'System32\netsh.exe') interface tcp show global 2>$null | Out-String) } catch {}
     $timestampsEnabled = [bool]($timestampsOutput -match '(?im)timestamps.*enabled|метк.*включ')
     Add-ItemResult 'TCP timestamps' $(if ($timestampsEnabled) { 'OK' } else { 'WARN' }) $(if ($timestampsEnabled) { 'Включены' } else { 'Не удалось подтвердить включённое состояние' })
 
-    $winws = Get-ZapretPath 'bin\winws.exe'
-    Add-ItemResult 'winws' $(if (Test-Path -LiteralPath $winws) { 'OK' } else { 'ERROR' }) $winws
+    $winws = $null
+    try { $winws = Get-ZapretEnginePath } catch {}
+    Add-ItemResult 'winws' $(if ($winws) { 'OK' } else { 'ERROR' }) $(if ($winws) { $winws } else { 'Не найден winws2.exe / winws.exe' })
 
     $drivers = @(Get-ChildItem -LiteralPath (Get-ZapretPath 'bin') -Filter '*.sys' -File -ErrorAction SilentlyContinue)
     Add-ItemResult 'WinDivert driver' $(if ($drivers.Count -gt 0) { 'OK' } else { 'ERROR' }) $(if ($drivers.Count -gt 0) { ($drivers.Name -join ', ') } else { 'Файл *.sys не найден' })
@@ -1822,7 +2246,7 @@ function Get-ZapretTestTargets {
     $items = New-Object 'System.Collections.Generic.List[object]'
 
     if (Test-Path -LiteralPath $path) {
-        foreach ($line in Get-Content -LiteralPath $path -ErrorAction SilentlyContinue) {
+        foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction SilentlyContinue) {
             $trimmed = ($line + '').Trim()
             if (-not $trimmed -or $trimmed.StartsWith('#') -or $trimmed.StartsWith('::')) { continue }
 
@@ -1849,6 +2273,7 @@ function Get-ZapretTestTargets {
             if ($value -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $value = 'https://' + $value }
             try {
                 $uri = [Uri]$value
+                if ($uri.Scheme -notin @('http','https') -or -not $uri.DnsSafeHost) { continue }
                 $port = if ($uri.IsDefaultPort) { if ($uri.Scheme -eq 'http') { 80 } else { 443 } } else { $uri.Port }
                 [void]$items.Add([PSCustomObject]@{
                     Name = $name
@@ -1884,6 +2309,7 @@ function Invoke-TcpConnectProbe {
     )
 
     $client = New-Object System.Net.Sockets.TcpClient
+    $async = $null
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
         $async = $client.BeginConnect($HostName, $Port, $null, $null)
@@ -1898,6 +2324,7 @@ function Invoke-TcpConnectProbe {
         return [PSCustomObject]@{ Success=$false; TimeMs=$watch.ElapsedMilliseconds; Details=$_.Exception.Message }
     } finally {
         $client.Close()
+        if ($async) { try { $async.AsyncWaitHandle.Close() } catch {} }
     }
 }
 
@@ -1991,12 +2418,13 @@ function Invoke-HttpHeaderProbe {
         $request.ReadWriteTimeout = $TimeoutMs
         $request.AllowAutoRedirect = $true
         $request.KeepAlive = $false
+        $request.Proxy = $null
         $request.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ZapretUI'
         $response = [System.Net.HttpWebResponse]$request.GetResponse()
         $watch.Stop()
         $code = [int]$response.StatusCode
         return [PSCustomObject]@{
-            Success = ($code -ge 200 -and $code -lt 500)
+            Success = ($code -ge 200 -and $code -lt 400)
             TimeMs = $watch.ElapsedMilliseconds
             Code = [string]$code
             Details = [string]$response.StatusDescription
@@ -2008,7 +2436,7 @@ function Invoke-HttpHeaderProbe {
                 $response = [System.Net.HttpWebResponse]$_.Exception.Response
                 $code = [int]$response.StatusCode
                 return [PSCustomObject]@{
-                    Success = ($code -ge 200 -and $code -lt 500)
+                    Success = ($code -ge 200 -and $code -lt 400)
                     TimeMs = $watch.ElapsedMilliseconds
                     Code = [string]$code
                     Details = [string]$response.StatusDescription
@@ -2144,11 +2572,76 @@ function Find-ZapretStrategyByProfileName {
     } | Select-Object -First 1
 }
 
+function Get-ZapretRuntimeSnapshot {
+    $state = Get-ZapretServiceState
+    if ($state.WinwsRunning -and -not $state.ServiceInstalled) {
+        $processes = @(Get-ZapretRuntimeProcesses)
+        if ($processes.Count -gt 1) { throw 'Запущено несколько ручных процессов этой установки. Остановите их явно перед изменением конфигурации.' }
+        $process = $processes | Select-Object -First 1
+        if (-not $process) { $state.WinwsRunning = $false }
+        if ($process) {
+            $command = Get-ZapretProcessCommandLine -ProcessId $process.Id
+            $match = [regex]::Match([string]$command, '^\s*(?:"[^"]+"|\S+)\s+(?<args>.*)$', 'Singleline')
+            if ($match.Success) {
+                $state | Add-Member -NotePropertyName ManualArguments -NotePropertyValue $match.Groups['args'].Value
+                $state | Add-Member -NotePropertyName ManualExecutable -NotePropertyValue $process.Path
+            } else { throw 'Не удалось прочитать команду ручного процесса; операция отменена до изменения его состояния.' }
+        }
+        if ($state.ManualStrategyPath -and (Test-Path -LiteralPath $state.ManualStrategyPath)) {
+            $state | Add-Member -NotePropertyName ManualStrategyFingerprint -NotePropertyValue (Get-ZapretStrategyFingerprint $state.ManualStrategyPath)
+        }
+    }
+    return $state
+}
+
+function Get-ZapretServiceStartArgument {
+    param([Parameter(Mandatory=$true)][object]$State)
+    if ($State.PSObject.Properties['ServiceStart']) {
+        switch ($State.ServiceStart) { 3 { return 'demand' }; 4 { return 'disabled' } }
+    }
+    if ($State.PSObject.Properties['ServiceDelayedAutoStart'] -and $State.ServiceDelayedAutoStart) { return 'delayed-auto' }
+    return 'auto'
+}
+
+function Restore-ZapretRuntimeState {
+    param([Parameter(Mandatory=$true)][object]$State)
+    if ($State.ServiceInstalled) {
+        if (-not $State.ImagePath) { throw 'Не сохранена исходная команда службы; автоматический откат невозможен.' }
+        Stop-ZapretServiceForReconfigure
+        $start = Get-ZapretServiceStartArgument $State
+        $verb = if (Get-Service -Name 'zapret' -ErrorAction SilentlyContinue) { 'config' } else { 'create' }
+        Invoke-ScCommand -Arguments ($verb + ' zapret binPath= "' + $State.ImagePath.Replace('"', '\"') + '" start= ' + $start) | Out-Null
+        if ($State.Strategy) { Set-ZapretServiceMarker $State.Strategy }
+        if ($State.ServiceStatus -eq 'Running') {
+            $label = if ($State.Strategy) { $State.Strategy } else { 'исходная конфигурация' }
+            Start-ZapretConfiguredService -StrategyName $label
+        }
+    } elseif ($State.WinwsRunning) {
+        if ((Get-ZapretServiceState).ServiceKeyPresent) { Remove-ZapretServices }
+        if ($State.PSObject.Properties['ManualArguments']) {
+            Stop-ZapretStandalone
+            $process = Start-Process -FilePath $State.ManualExecutable -ArgumentList $State.ManualArguments -WorkingDirectory (Split-Path -Parent $State.ManualExecutable) -WindowStyle Hidden -PassThru
+            Start-Sleep -Milliseconds 700
+            $process.Refresh()
+            if ($process.HasExited) { throw 'Исходный ручной процесс завершился при восстановлении.' }
+            if ($State.ManualStrategyPath) { Set-ZapretManualSession -Process $process -StrategyPath $State.ManualStrategyPath }
+        } else {
+            if (-not $State.ManualStrategyPath) { throw 'Не сохранена исходная ручная стратегия.' }
+            if ($State.PSObject.Properties['ManualStrategyFingerprint'] -and (Get-ZapretStrategyFingerprint $State.ManualStrategyPath) -ne $State.ManualStrategyFingerprint) { throw 'Исходный BAT изменён; восстановление по нему отменено.' }
+            Start-ZapretStandalone -StrategyPath $State.ManualStrategyPath | Out-Null
+        }
+    } else {
+        if ((Get-ZapretServiceState).ServiceKeyPresent) { Remove-ZapretServices }
+    }
+}
+
 function Enter-ZapretStrategyTestMode {
     param([Parameter(Mandatory=$true)][string]$StrategyPath)
 
     $selected = Get-Item -LiteralPath $StrategyPath -ErrorAction Stop
-    $before = Get-ZapretServiceState
+    Assert-ZapretServiceOwnership
+    $before = Get-ZapretRuntimeSnapshot
+    if ($before.ServiceKeyPresent -and -not $before.ServiceInstalled) { throw 'Исправьте повреждённую службу перед проверкой стратегий.' }
     if ($before.WinwsRunning -and -not $before.ServiceInstalled) {
         throw 'Обнаружен ручной запуск winws. Остановите его перед временной проверкой другой стратегии, чтобы не потерять исходную командную строку.'
     }
@@ -2172,21 +2665,14 @@ function Enter-ZapretStrategyTestMode {
             Start-Sleep -Milliseconds 900
         } catch {
             $activationError = $_.Exception.Message
-            try {
-                if ($before.ServiceInstalled -and $beforeStrategyPath) {
-                    Set-ZapretServiceStrategy -StrategyPath $beforeStrategyPath -CreateIfMissing | Out-Null
-                    if ($before.ServiceStatus -ne 'Running') {
-                        Stop-ZapretServiceForReconfigure
-                    }
-                } elseif (-not $before.ServiceInstalled) {
-                    Remove-ZapretServices
-                }
-            } catch {}
+            try { Restore-ZapretRuntimeState $before }
+            catch { $activationError += ' Откат не завершён: ' + $_.Exception.Message }
             throw "Не удалось активировать тестовый профиль. Исходная конфигурация восстановлена при возможности. Причина: $activationError"
         }
     }
 
     return [PSCustomObject]@{
+        BeforeState = $before
         SelectedProfile = $selectedProfile
         SelectedStrategyPath = $selected.FullName
         Changed = $changed
@@ -2202,6 +2688,10 @@ function Exit-ZapretStrategyTestMode {
 
     if (-not $Session.Changed) { return 'Профиль уже был активен, восстановление не требовалось.' }
 
+    if ($Session.PSObject.Properties['BeforeState']) {
+        Restore-ZapretRuntimeState $Session.BeforeState
+        return 'Исходная команда и состояние zapret восстановлены.'
+    }
     if ($Session.BeforeServiceInstalled) {
         if (-not $Session.BeforeStrategyPath) {
             throw 'Тест завершён, но предыдущая BAT-стратегия службы не найдена. Выберите нужную стратегию и установите её вручную.'
@@ -2218,7 +2708,9 @@ function Exit-ZapretStrategyTestMode {
 }
 
 function New-ZapretStrategyComparisonSession {
-    $before = Get-ZapretServiceState
+    Assert-ZapretServiceOwnership
+    $before = Get-ZapretRuntimeSnapshot
+    if ($before.ServiceKeyPresent -and -not $before.ServiceInstalled) { throw 'Исправьте повреждённую службу перед проверкой стратегий.' }
     if ($before.WinwsRunning -and -not $before.ServiceInstalled) {
         throw 'Обнаружен ручной запуск winws. Остановите его перед сравнением стратегий, чтобы UI мог безопасно восстановить исходное состояние.'
     }
@@ -2241,6 +2733,7 @@ function New-ZapretStrategyComparisonSession {
         BeforeServiceStatus = $before.ServiceStatus
         BeforeStrategy = $before.Strategy
         BeforeStrategyPath = $beforeStrategyPath
+        BeforeState = $before
         TemporaryService = -not $before.ServiceInstalled
         ServiceCreated = $false
     }
@@ -2263,6 +2756,10 @@ function Set-ZapretComparisonStrategy {
 function Restore-ZapretStrategyComparisonSession {
     param([Parameter(Mandatory=$true)][object]$Session)
 
+    if ($Session.PSObject.Properties['BeforeState']) {
+        Restore-ZapretRuntimeState $Session.BeforeState
+        return 'Исходная команда и состояние zapret восстановлены.'
+    }
     if ($Session.BeforeServiceInstalled) {
         if (-not $Session.BeforeStrategyPath) {
             throw 'Исходная служба была установлена, но её BAT-стратегия не найдена. Восстановите нужную службу вручную.'
@@ -2348,14 +2845,14 @@ function Get-ZapretStrategyAnalytics {
         })
     }
 
-    return @($analytics.ToArray() | Sort-Object @{Expression='Score';Descending=$true}, @{Expression='SuccessPercent';Descending=$true}, @{Expression='StabilityPercent';Descending=$true}, @{Expression='Fail';Descending=$false}, @{Expression='AvgRttMs';Descending=$false})
+    return @($analytics.ToArray() | Sort-Object @{Expression={ [int]($_.OK + $_.Partial -gt 0) };Descending=$true}, @{Expression='Score';Descending=$true}, @{Expression='SuccessPercent';Descending=$true}, @{Expression='StabilityPercent';Descending=$true}, @{Expression='Fail';Descending=$false}, @{Expression='AvgRttMs';Descending=$false})
 }
 
 function Apply-ZapretStrategyWithRollback {
     param([Parameter(Mandatory=$true)][string]$StrategyPath)
 
     $selected = Get-Item -LiteralPath $StrategyPath -ErrorAction Stop
-    $before = Get-ZapretServiceState
+    $before = Get-ZapretRuntimeSnapshot
     $beforeStrategyPath = $null
     if ($before.ServiceInstalled -and $before.Strategy) {
         $old = Find-ZapretStrategyByProfileName -ProfileName ([string]$before.Strategy)
@@ -2368,19 +2865,8 @@ function Apply-ZapretStrategyWithRollback {
         return [PSCustomObject]@{ Success=$true; Strategy=$selected.BaseName; RolledBack=$false; Message="Стратегия $($selected.BaseName) применена как служба." }
     } catch {
         $reason = $_.Exception.Message
-        $rollbackMessage = ''
-        try {
-            if ($before.ServiceInstalled -and $beforeStrategyPath) {
-                Set-ZapretServiceStrategy -StrategyPath $beforeStrategyPath -CreateIfMissing | Out-Null
-                if ($before.ServiceStatus -ne 'Running') { Stop-ZapretServiceForReconfigure }
-                $rollbackMessage = " Восстановлена стратегия $($before.Strategy)."
-            } elseif (-not $before.ServiceInstalled) {
-                Remove-ZapretServices
-                $rollbackMessage = ' Временная служба удалена.'
-            }
-        } catch {
-            $rollbackMessage = ' Автоматический откат не удался: ' + $_.Exception.Message
-        }
+        try { Restore-ZapretRuntimeState $before; $rollbackMessage = ' Исходное состояние восстановлено.' }
+        catch { $rollbackMessage = ' Автоматический откат не удался: ' + $_.Exception.Message }
         Write-ZapretUiLog -Level 'ERROR' -Category 'Service' -Message "Не удалось применить $($selected.BaseName): $reason.$rollbackMessage" | Out-Null
         throw "Не удалось применить стратегию $($selected.BaseName): $reason.$rollbackMessage"
     }
